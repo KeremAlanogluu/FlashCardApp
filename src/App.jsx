@@ -10,13 +10,223 @@ const TRANSLATION_LANGUAGES = [
 ];
 
 const SAVED_CARDS_STORAGE_KEY = 'ocr-flashcard-saved-cards-v1';
+const TRANSLATION_CACHE_STORAGE_KEY = 'ocr-flashcard-translation-cache-v2';
+const THEME_STORAGE_KEY = 'ocr-flashcard-theme-v1';
 
-const emptyMetrics = {
-  naturalWidth: 0,
-  naturalHeight: 0,
-  renderedWidth: 0,
-  renderedHeight: 0,
+const palettes = {
+  light: {
+    pageBg: '#f5f7fb',
+    text: '#172033',
+    textMuted: '#68758c',
+    textSecondary: '#35405a',
+    surface: '#ffffff',
+    border: '#d9e0eb',
+    borderStrong: '#cbd7e8',
+    trackBg: '#dce3ef',
+    accent: '#175ddc',
+    accentText: '#ffffff',
+    accentTint: '#eef5ff',
+    accentTintStrong: '#eef3fb',
+    accentSoft: 'rgba(23, 93, 220, 0.1)',
+    rangeSelectedBg: 'rgba(23, 93, 220, 0.24)',
+    success: '#17643a',
+    successText: '#ffffff',
+    successBorder: '#b8d6c2',
+    successTint: '#f1fbf4',
+    successTextStrong: '#23352b',
+    successMutedText: '#4f6258',
+    danger: 'rgba(220, 38, 38, 0.9)',
+    dangerText: '#ffffff',
+    dangerTint: 'rgba(220, 38, 38, 0.12)',
+    warning: '#92650c',
+    warningText: '#92650c',
+    warningTint: '#fdf3d9',
+    warningBorder: '#e6c877',
+    shadow: 'rgba(23, 32, 51, 0.12)',
+    deleteBorder: 'rgba(23, 32, 51, 0.16)',
+    placeholderBorder: '#b8c2d2',
+    dividerSoft: '#e3e9f2',
+    emptyBorder: '#d0d8e5',
+    inputBorder: '#a7c7b3',
+    flashcardFrontBg: '#f8fbff',
+  },
+  dark: {
+    pageBg: '#0f1117',
+    text: '#e7eaf1',
+    textMuted: '#96a0b3',
+    textSecondary: '#c3cad9',
+    surface: '#1a1d27',
+    border: '#2b2f3d',
+    borderStrong: '#3a3f52',
+    trackBg: '#242835',
+    accent: '#5b93ff',
+    accentText: '#0b1220',
+    accentTint: 'rgba(91, 147, 255, 0.14)',
+    accentTintStrong: 'rgba(91, 147, 255, 0.12)',
+    accentSoft: 'rgba(91, 147, 255, 0.18)',
+    rangeSelectedBg: 'rgba(91, 147, 255, 0.3)',
+    success: '#4ade80',
+    successText: '#08130d',
+    successBorder: '#2f5a43',
+    successTint: 'rgba(74, 222, 128, 0.1)',
+    successTextStrong: '#bcead0',
+    successMutedText: '#93b0a0',
+    danger: 'rgba(248, 113, 113, 0.9)',
+    dangerText: '#2a0b0d',
+    dangerTint: 'rgba(248, 113, 113, 0.16)',
+    warning: '#f3d27a',
+    warningText: '#f3d27a',
+    warningTint: 'rgba(243, 210, 122, 0.14)',
+    warningBorder: 'rgba(243, 210, 122, 0.5)',
+    shadow: 'rgba(0, 0, 0, 0.5)',
+    deleteBorder: 'rgba(231, 234, 241, 0.2)',
+    placeholderBorder: '#3a3f52',
+    dividerSoft: '#2b2f3d',
+    emptyBorder: '#333a4d',
+    inputBorder: '#3d6b52',
+    flashcardFrontBg: '#1b2130',
+  },
 };
+
+function loadTheme() {
+  if (typeof window === 'undefined') return 'light';
+
+  try {
+    const storedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (storedTheme === 'light' || storedTheme === 'dark') return storedTheme;
+  } catch (error) {
+    console.error(error);
+  }
+
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+const LEITNER_INTERVALS_DAYS = [1, 2, 4, 8, 16];
+
+function addDays(date, days) {
+  const next = new Date(date);
+  next.setDate(next.getDate() + days);
+  return next;
+}
+
+function createSchedule() {
+  return {
+    box: 1,
+    dueAt: new Date().toISOString(),
+    lastReviewedAt: null,
+  };
+}
+
+function isCardDue(card, now = new Date()) {
+  return new Date(card.dueAt ?? 0) <= now;
+}
+
+function gradeCard(card, knewIt) {
+  const now = new Date();
+  const nextBox = knewIt ? Math.min((card.box ?? 1) + 1, LEITNER_INTERVALS_DAYS.length) : 1;
+
+  return {
+    ...card,
+    box: nextBox,
+    dueAt: addDays(now, LEITNER_INTERVALS_DAYS[nextBox - 1]).toISOString(),
+    lastReviewedAt: now.toISOString(),
+  };
+}
+
+const FALLBACK_DISTRACTORS = {
+  tr: ['ev', 'kitap', 'su', 'zaman', 'gece', 'sokak', 'deniz'],
+  en: ['house', 'book', 'water', 'time', 'night', 'street', 'sea'],
+  fr: ['maison', 'livre', 'eau', 'temps', 'nuit', 'rue', 'mer'],
+};
+
+function pickFallbackDistractor(languageCode, excludeText) {
+  const pool = (FALLBACK_DISTRACTORS[languageCode] ?? FALLBACK_DISTRACTORS.en).filter(
+    (word) => word.toLowerCase() !== cleanText(excludeText).toLowerCase(),
+  );
+
+  return pool[Math.floor(Math.random() * pool.length)] ?? `${excludeText}?`;
+}
+
+function pickDistractor(pool, currentCard, textField, languageField) {
+  const candidates = pool.filter(
+    (candidate) =>
+      candidate.id !== currentCard.id &&
+      candidate[languageField] === currentCard[languageField] &&
+      cleanText(candidate[textField]).toLowerCase() !==
+        cleanText(currentCard[textField]).toLowerCase(),
+  );
+
+  if (candidates.length === 0) return null;
+  return candidates[Math.floor(Math.random() * candidates.length)][textField];
+}
+
+function buildStudyEntry(card, direction, pool) {
+  const showOriginal =
+    direction === 'mixed' ? Math.random() < 0.5 : direction === 'original-to-translated';
+
+  const promptText = showOriginal ? card.originalText : card.translatedText;
+  const promptLanguage = showOriginal ? card.sourceLanguage : card.targetLanguage;
+  const answerText = showOriginal ? card.translatedText : card.originalText;
+  const answerLanguage = showOriginal ? card.targetLanguage : card.sourceLanguage;
+  const answerField = showOriginal ? 'translatedText' : 'originalText';
+  const answerLanguageField = showOriginal ? 'targetLanguage' : 'sourceLanguage';
+
+  const distractor =
+    pickDistractor(pool, card, answerField, answerLanguageField) ??
+    pickFallbackDistractor(answerLanguage, answerText);
+
+  return {
+    cardId: card.id,
+    cardType: card.type ?? getCardType(card.originalText),
+    promptText,
+    promptLanguage,
+    answerLanguage,
+    correctAnswer: answerText,
+    options: [answerText, distractor].sort(() => Math.random() - 0.5),
+  };
+}
+
+function formatDueLabel(dueAt) {
+  const dueDay = new Date(dueAt);
+  dueDay.setHours(0, 0, 0, 0);
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+
+  const diffDays = Math.round((dueDay.getTime() - today.getTime()) / 86400000);
+
+  if (diffDays <= 0) return 'Due now';
+  if (diffDays === 1) return 'Due tomorrow';
+  return `Due in ${diffDays} days`;
+}
+
+function createPageId() {
+  return `page-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function createPage(file) {
+  return {
+    id: createPageId(),
+    name: file.name,
+    file,
+    imageUrl: URL.createObjectURL(file),
+    status: 'pending',
+    progress: 0,
+    statusMessage: 'Queued',
+    boxes: [],
+    ocrText: '',
+    boxSource: null,
+    metrics: { naturalWidth: 0, naturalHeight: 0 },
+  };
+}
+
+function loadImageDimensions(url) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve({ naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight });
+    img.onerror = () => resolve({ naturalWidth: 0, naturalHeight: 0 });
+    img.src = url;
+  });
+}
 
 function hasUsableBbox(item) {
   return (
@@ -68,6 +278,9 @@ function loadSavedCards() {
     return parsedCards.map((card) => ({
       ...card,
       type: card.type ?? getCardType(card.originalText),
+      box: card.box ?? 1,
+      dueAt: card.dueAt ?? new Date().toISOString(),
+      lastReviewedAt: card.lastReviewedAt ?? null,
     }));
   } catch (error) {
     console.error(error);
@@ -83,6 +296,78 @@ function persistSavedCards(cards) {
   } catch (error) {
     console.error(error);
   }
+}
+
+function loadTranslationCache() {
+  if (typeof window === 'undefined') return {};
+
+  try {
+    const raw = window.localStorage.getItem(TRANSLATION_CACHE_STORAGE_KEY);
+    if (!raw) return {};
+
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (error) {
+    console.error(error);
+    return {};
+  }
+}
+
+function persistTranslationCache(cache) {
+  if (typeof window === 'undefined') return;
+
+  try {
+    window.localStorage.setItem(TRANSLATION_CACHE_STORAGE_KEY, JSON.stringify(cache));
+  } catch (error) {
+    console.error(error);
+  }
+}
+
+function getTranslationCacheKey(source, text) {
+  return `${source}::${cleanText(text).toLowerCase()}`;
+}
+
+// MyMemory's `match` score reflects how similar the query is to the memory
+// entry it found, not whether the translation is correct — a bad community
+// entry that exactly matches the query still scores match:1. So we only use
+// it to flag "no memory hit, this is raw machine translation" (very low
+// match), not as a general correctness signal.
+function pickBestTranslation(result) {
+  const primaryText = cleanText(result?.responseData?.translatedText);
+  const primaryMatch = Number(result?.responseData?.match);
+  const candidates = [];
+
+  if (primaryText) {
+    candidates.push({ text: primaryText, match: Number.isFinite(primaryMatch) ? primaryMatch : 0 });
+  }
+
+  if (Array.isArray(result?.matches)) {
+    for (const candidate of result.matches) {
+      const text = cleanText(candidate?.translation);
+      const match = Number(candidate?.match);
+      if (text) candidates.push({ text, match: Number.isFinite(match) ? match : 0 });
+    }
+  }
+
+  if (candidates.length === 0) {
+    return { text: 'No translation result found.', confidence: null, alternates: [] };
+  }
+
+  const bestByText = new Map();
+  for (const candidate of candidates) {
+    const key = candidate.text.toLowerCase();
+    if (!bestByText.has(key) || bestByText.get(key).match < candidate.match) {
+      bestByText.set(key, candidate);
+    }
+  }
+
+  const ranked = [...bestByText.values()].sort((a, b) => b.match - a.match);
+  const best = ranked[0];
+  const alternates = ranked
+    .slice(1, 3)
+    .map((candidate) => candidate.text);
+
+  return { text: best.text, confidence: best.match, alternates };
 }
 
 function normalizeOcrItem(item, index, source) {
@@ -290,7 +575,44 @@ function TrashIcon() {
   );
 }
 
-function Flashcard({ card, onDelete }) {
+function SunIcon() {
+  return (
+    <svg
+      width="18"
+      height="18"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+    </svg>
+  );
+}
+
+function MoonIcon() {
+  return (
+    <svg
+      width="18"
+      height="18"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z" />
+    </svg>
+  );
+}
+
+function Flashcard({ card, onDelete, styles }) {
   const [isFlipped, setIsFlipped] = useState(false);
   const isSentence = card.type === 'sentence';
 
@@ -344,6 +666,9 @@ function Flashcard({ card, onDelete }) {
             {card.originalText}
           </strong>
           <span style={styles.cardHint}>Click to flip</span>
+          <span style={styles.cardScheduleInfo}>
+            Box {card.box ?? 1} · {formatDueLabel(card.dueAt)}
+          </span>
         </div>
 
         <div style={{ ...styles.flashcardFace, ...styles.flashcardBack }}>
@@ -376,29 +701,36 @@ function Flashcard({ card, onDelete }) {
 
 function App() {
   const imageRef = useRef(null);
-  const objectUrlRef = useRef(null);
   const translationRequestRef = useRef(0);
+  const pagesRef = useRef([]);
+  const isProcessingRef = useRef(false);
 
-  const [image, setImage] = useState(null);
-  const [boxes, setBoxes] = useState([]);
+  const [theme, setTheme] = useState(() => loadTheme());
+  const [pages, setPages] = useState([]);
+  const [activePageId, setActivePageId] = useState(null);
   const [selectedText, setSelectedText] = useState(null);
   const [selectionMode, setSelectionMode] = useState('word');
   const [rangeStartIndex, setRangeStartIndex] = useState(null);
   const [selectedRange, setSelectedRange] = useState(null);
+  const [lastSelectedIndex, setLastSelectedIndex] = useState(null);
   const [translatedText, setTranslatedText] = useState('');
   const [translations, setTranslations] = useState({});
   const [isTranslating, setIsTranslating] = useState(false);
   const [sourceLanguage, setSourceLanguage] = useState('tr');
   const [targetLanguage, setTargetLanguage] = useState('en');
   const [savedCards, setSavedCards] = useState(() => loadSavedCards());
-  const [status, setStatus] = useState('Upload a photo of a book page.');
-  const [progress, setProgress] = useState(0);
-  const [isProcessing, setIsProcessing] = useState(false);
-  const [ocrText, setOcrText] = useState('');
-  const [boxSource, setBoxSource] = useState(null);
-  const [metrics, setMetrics] = useState(emptyMetrics);
+  const [translationCache, setTranslationCache] = useState(() => loadTranslationCache());
+  const [isStudyOpen, setIsStudyOpen] = useState(false);
+  const [studyDirection, setStudyDirection] = useState('original-to-translated');
+  const [studyQueue, setStudyQueue] = useState([]);
+  const [studyIndex, setStudyIndex] = useState(0);
+  const [selectedStudyOption, setSelectedStudyOption] = useState(null);
 
-  const canDrawBoxes = metrics.naturalWidth > 0 && metrics.naturalHeight > 0;
+  const styles = useMemo(() => createStyles(palettes[theme]), [theme]);
+  const activePage = pages.find((page) => page.id === activePageId) ?? null;
+  const canDrawBoxes = Boolean(
+    activePage && activePage.metrics.naturalWidth > 0 && activePage.metrics.naturalHeight > 0,
+  );
 
   const targetLanguageOptions = useMemo(
     () => TRANSLATION_LANGUAGES.filter((language) => language.code !== sourceLanguage),
@@ -415,26 +747,30 @@ function App() {
       ),
     [savedCards],
   );
+  const dueCards = useMemo(() => savedCards.filter((card) => isCardDue(card)), [savedCards]);
+  const currentStudyEntry = studyQueue[studyIndex];
 
   const overlayBoxes = useMemo(() => {
-    if (!canDrawBoxes) return [];
+    if (!canDrawBoxes || !activePage) return [];
 
-    return boxes.map((box, index) => {
-      const left = (box.bbox.x0 / metrics.naturalWidth) * 100;
-      const top = (box.bbox.y0 / metrics.naturalHeight) * 100;
-      const width = ((box.bbox.x1 - box.bbox.x0) / metrics.naturalWidth) * 100;
-      const height = ((box.bbox.y1 - box.bbox.y0) / metrics.naturalHeight) * 100;
-      const isRangeStart = rangeStartIndex === index;
+    const { naturalWidth, naturalHeight } = activePage.metrics;
+
+    return activePage.boxes.map((box, index) => {
+      const left = (box.bbox.x0 / naturalWidth) * 100;
+      const top = (box.bbox.y0 / naturalHeight) * 100;
+      const width = ((box.bbox.x1 - box.bbox.x0) / naturalWidth) * 100;
+      const height = ((box.bbox.y1 - box.bbox.y0) / naturalHeight) * 100;
       const isInSelectedRange =
         selectedRange &&
         index >= Math.min(selectedRange.start, selectedRange.end) &&
         index <= Math.max(selectedRange.start, selectedRange.end);
+      const isHighlighted =
+        rangeStartIndex === index || isInSelectedRange || lastSelectedIndex === index;
 
       return {
         ...box,
         index,
-        isRangeStart,
-        isInSelectedRange,
+        isHighlighted,
         style: {
           left: `${left}%`,
           top: `${top}%`,
@@ -443,24 +779,37 @@ function App() {
         },
       };
     });
-  }, [
-    boxes,
-    canDrawBoxes,
-    metrics.naturalHeight,
-    metrics.naturalWidth,
-    rangeStartIndex,
-    selectedRange,
-  ]);
+  }, [activePage, canDrawBoxes, lastSelectedIndex, rangeStartIndex, selectedRange]);
+
+  const updatePages = (updater) => {
+    const nextPages = typeof updater === 'function' ? updater(pagesRef.current) : updater;
+    pagesRef.current = nextPages;
+    setPages(nextPages);
+  };
 
   useEffect(() => {
     return () => {
-      if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
+      pagesRef.current.forEach((page) => URL.revokeObjectURL(page.imageUrl));
     };
   }, []);
 
   useEffect(() => {
     persistSavedCards(savedCards);
   }, [savedCards]);
+
+  useEffect(() => {
+    persistTranslationCache(translationCache);
+  }, [translationCache]);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch (error) {
+      console.error(error);
+    }
+  }, [theme]);
 
   useEffect(() => {
     if (sourceLanguage === targetLanguage) {
@@ -477,20 +826,23 @@ function App() {
   }, [sourceLanguage, targetLanguage]);
 
   useEffect(() => {
-    setTranslatedText(translations[targetLanguage] ?? '');
+    setTranslatedText(translations[targetLanguage]?.text ?? '');
   }, [targetLanguage, translations]);
 
   useEffect(() => {
     const imageElement = imageRef.current;
-    if (!imageElement) return undefined;
+    const pageId = activePage?.id;
+    if (!imageElement || !pageId) return undefined;
 
     const updateMetrics = () => {
-      setMetrics({
+      const dims = {
         naturalWidth: imageElement.naturalWidth || 0,
         naturalHeight: imageElement.naturalHeight || 0,
-        renderedWidth: imageElement.clientWidth || 0,
-        renderedHeight: imageElement.clientHeight || 0,
-      });
+      };
+
+      updatePages((currentPages) =>
+        currentPages.map((page) => (page.id === pageId ? { ...page, metrics: dims } : page)),
+      );
     };
 
     updateMetrics();
@@ -503,31 +855,148 @@ function App() {
       observer.disconnect();
       window.removeEventListener('resize', updateMetrics);
     };
-  }, [image]);
+  }, [activePage?.id]);
+
+  const processQueue = async () => {
+    if (isProcessingRef.current) return;
+
+    const nextPage = pagesRef.current.find((page) => page.status === 'pending');
+    if (!nextPage) return;
+
+    isProcessingRef.current = true;
+
+    updatePages((currentPages) =>
+      currentPages.map((page) =>
+        page.id === nextPage.id
+          ? { ...page, status: 'processing', statusMessage: 'Preparing OCR worker...', progress: 0 }
+          : page,
+      ),
+    );
+
+    let worker;
+    try {
+      worker = await createWorker(OCR_LANGUAGES, OEM.LSTM_ONLY, {
+        logger: (message) => {
+          updatePages((currentPages) =>
+            currentPages.map((page) => {
+              if (page.id !== nextPage.id) return page;
+              return {
+                ...page,
+                statusMessage: message.status ?? page.statusMessage,
+                progress:
+                  typeof message.progress === 'number'
+                    ? Math.round(message.progress * 100)
+                    : page.progress,
+              };
+            }),
+          );
+        },
+      });
+
+      await worker.setParameters({
+        tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
+        preserve_interword_spaces: '1',
+        user_defined_dpi: '300',
+      });
+
+      const { data } = await worker.recognize(
+        nextPage.file,
+        {},
+        { text: true, blocks: true, hocr: true, tsv: true },
+      );
+      const dimensions = await loadImageDimensions(nextPage.imageUrl);
+
+      const normalized = normalizeOcrBoxes(data);
+      const fallbackBoxes = buildApproximateLineBoxes(
+        data?.text,
+        dimensions.naturalWidth,
+        dimensions.naturalHeight,
+      );
+      const finalBoxes = normalized.boxes.length > 0 ? normalized.boxes : fallbackBoxes;
+      const finalSource = normalized.boxes.length > 0 ? normalized.source : 'approx-line';
+
+      updatePages((currentPages) =>
+        currentPages.map((page) =>
+          page.id === nextPage.id
+            ? {
+                ...page,
+                status: 'done',
+                ocrText: data?.text ?? '',
+                boxes: finalBoxes,
+                boxSource: finalBoxes.length > 0 ? finalSource : normalized.source,
+                metrics: dimensions,
+                statusMessage:
+                  finalBoxes.length > 0
+                    ? `${finalBoxes.length} clickable boxes ready (${finalSource}).`
+                    : 'Text was read but Tesseract did not produce coordinates.',
+                progress: 100,
+              }
+            : page,
+        ),
+      );
+    } catch (error) {
+      console.error(error);
+      updatePages((currentPages) =>
+        currentPages.map((page) =>
+          page.id === nextPage.id
+            ? {
+                ...page,
+                status: 'error',
+                statusMessage: `OCR error: ${error?.message ?? 'Unknown error'}`,
+              }
+            : page,
+        ),
+      );
+    } finally {
+      if (worker) await worker.terminate();
+      isProcessingRef.current = false;
+      processQueue();
+    }
+  };
 
   const handleImageUpload = (event) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
+    const files = Array.from(event.target.files ?? []);
+    if (files.length === 0) return;
 
-    if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
+    const newPages = files.map(createPage);
 
-    const nextImageUrl = URL.createObjectURL(file);
-    objectUrlRef.current = nextImageUrl;
+    updatePages((currentPages) => [...currentPages, ...newPages]);
+    setActivePageId((currentId) => currentId ?? newPages[0].id);
 
-    setImage(nextImageUrl);
-    setBoxes([]);
+    event.target.value = '';
+    processQueue();
+  };
+
+  const handleSwitchPage = (pageId) => {
+    if (pageId === activePageId) return;
+
+    setActivePageId(pageId);
     setSelectedText(null);
     setRangeStartIndex(null);
     setSelectedRange(null);
+    setLastSelectedIndex(null);
     setTranslatedText('');
     setTranslations({});
     setIsTranslating(false);
-    setOcrText('');
-    setBoxSource(null);
-    setProgress(0);
-    setStatus('Preparing OCR worker...');
+  };
 
-    extractText(file);
+  const handleRemovePage = (pageId) => {
+    const pageToRemove = pages.find((page) => page.id === pageId);
+    if (pageToRemove) URL.revokeObjectURL(pageToRemove.imageUrl);
+
+    const remaining = pages.filter((page) => page.id !== pageId);
+    updatePages(remaining);
+
+    if (activePageId === pageId) {
+      setActivePageId(remaining.length > 0 ? remaining[0].id : null);
+      setSelectedText(null);
+      setRangeStartIndex(null);
+      setSelectedRange(null);
+      setLastSelectedIndex(null);
+      setTranslatedText('');
+      setTranslations({});
+      setIsTranslating(false);
+    }
   };
 
   const translateText = async (text, source = sourceLanguage, target = targetLanguage) => {
@@ -549,16 +1018,27 @@ function App() {
       return;
     }
 
+    const cacheKey = getTranslationCacheKey(source, cleanedText);
+    const cachedEntry = translationCache[cacheKey] ?? {};
+    const targets = TRANSLATION_LANGUAGES
+      .map((language) => language.code)
+      .filter((languageCode) => languageCode !== source);
+    const targetsToFetch = targets.filter((languageCode) => !cachedEntry[languageCode]);
+
+    if (targetsToFetch.length === 0) {
+      setTranslations(cachedEntry);
+      setTranslatedText(cachedEntry[target]?.text || 'No translation result found.');
+      setIsTranslating(false);
+      return;
+    }
+
     try {
       setIsTranslating(true);
       setTranslatedText('');
-      setTranslations({});
+      setTranslations(cachedEntry);
 
-      const targets = TRANSLATION_LANGUAGES
-        .map((language) => language.code)
-        .filter((languageCode) => languageCode !== source);
       const results = await Promise.all(
-        targets.map(async (targetCode) => {
+        targetsToFetch.map(async (targetCode) => {
           const endpoint = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(
             cleanedText,
           )}&langpair=${encodeURIComponent(`${source}|${targetCode}`)}`;
@@ -569,28 +1049,37 @@ function App() {
           }
 
           const result = await response.json();
-          const translated = cleanText(result?.responseData?.translatedText);
+          const isError = result?.responseStatus && result.responseStatus >= 400;
 
-          return [
-            targetCode,
-            result?.responseStatus && result.responseStatus >= 400
-              ? result?.responseDetails || 'No translation result found.'
-              : translated || 'No translation result found.',
-          ];
+          const entry = isError
+            ? { text: result?.responseDetails || 'No translation result found.', confidence: null, alternates: [] }
+            : pickBestTranslation(result);
+
+          return [targetCode, entry];
         }),
       );
 
       if (translationRequestRef.current === requestId) {
-        const nextTranslations = Object.fromEntries(results);
+        const nextTranslations = { ...cachedEntry, ...Object.fromEntries(results) };
         setTranslations(nextTranslations);
-        setTranslatedText(nextTranslations[target] || 'No translation result found.');
+        setTranslatedText(nextTranslations[target]?.text || 'No translation result found.');
+
+        // Don't memoize a "no result" placeholder — it's more likely a transient
+        // hiccup than a permanent fact about the word, so let the next lookup retry.
+        const cacheablePairs = results.filter(([, entry]) => entry.text !== 'No translation result found.');
+        if (cacheablePairs.length > 0) {
+          setTranslationCache((currentCache) => ({
+            ...currentCache,
+            [cacheKey]: { ...(currentCache[cacheKey] ?? {}), ...Object.fromEntries(cacheablePairs) },
+          }));
+        }
       }
     } catch (error) {
       console.error(error);
 
       if (translationRequestRef.current === requestId) {
         setTranslatedText('An error occurred during translation.');
-        setTranslations({});
+        setTranslations(cachedEntry);
       }
     } finally {
       if (translationRequestRef.current === requestId) {
@@ -607,10 +1096,27 @@ function App() {
     translateText(cleanedText, sourceLanguage, targetLanguage);
   };
 
+  const handleRetranslate = () => {
+    const cleanedText = cleanText(selectedText);
+    if (!cleanedText || isTranslating) return;
+
+    setSelectedText(cleanedText);
+    translateText(cleanedText, sourceLanguage, targetLanguage);
+  };
+
   const handleBoxClick = (box, index) => {
     if (selectionMode === 'word') {
+      if (index === lastSelectedIndex) {
+        setLastSelectedIndex(null);
+        setSelectedText(null);
+        setTranslatedText('');
+        setTranslations({});
+        return;
+      }
+
       setRangeStartIndex(null);
       setSelectedRange(null);
+      setLastSelectedIndex(index);
       selectAndTranslate(box.text);
       return;
     }
@@ -618,13 +1124,14 @@ function App() {
     if (rangeStartIndex === null || selectedRange) {
       setRangeStartIndex(index);
       setSelectedRange(null);
+      setLastSelectedIndex(null);
       setSelectedText(cleanText(box.text));
       setTranslatedText('');
       setTranslations({});
       return;
     }
 
-    const rangeText = buildRangeText(boxes, rangeStartIndex, index);
+    const rangeText = buildRangeText(activePage.boxes, rangeStartIndex, index);
 
     setSelectedRange({ start: rangeStartIndex, end: index });
     setRangeStartIndex(null);
@@ -635,11 +1142,13 @@ function App() {
     setSelectionMode(nextMode);
     setRangeStartIndex(null);
     setSelectedRange(null);
+    setLastSelectedIndex(null);
   };
 
   const handleClearRangeSelection = () => {
     setRangeStartIndex(null);
     setSelectedRange(null);
+    setLastSelectedIndex(null);
     setSelectedText(null);
     setTranslatedText('');
     setTranslations({});
@@ -660,6 +1169,7 @@ function App() {
       sourceLanguage,
       targetLanguage,
       createdAt: new Date().toISOString(),
+      ...createSchedule(),
     };
 
     setSavedCards((currentCards) => {
@@ -675,72 +1185,58 @@ function App() {
       if (alreadySaved) return currentCards;
       return [nextCard, ...currentCards];
     });
+
+    setLastSelectedIndex(null);
+    setRangeStartIndex(null);
+    setSelectedRange(null);
+  };
+
+  const toggleTheme = () => {
+    setTheme((currentTheme) => (currentTheme === 'dark' ? 'light' : 'dark'));
   };
 
   const handleDeleteCard = (cardId) => {
     setSavedCards((currentCards) => currentCards.filter((card) => card.id !== cardId));
   };
 
-  const extractText = async (fileObject) => {
-    let worker;
+  const handleStartStudy = () => {
+    if (dueCards.length === 0) return;
 
-    try {
-      setIsProcessing(true);
+    const shuffledCards = [...dueCards].sort(() => Math.random() - 0.5);
+    const entries = shuffledCards.map((card) => buildStudyEntry(card, studyDirection, savedCards));
 
-      worker = await createWorker(OCR_LANGUAGES, OEM.LSTM_ONLY, {
-        logger: (message) => {
-          if (message.status) setStatus(message.status);
-          if (typeof message.progress === 'number') {
-            setProgress(Math.round(message.progress * 100));
-          }
-        },
-      });
+    setStudyQueue(entries);
+    setStudyIndex(0);
+    setSelectedStudyOption(null);
+    setIsStudyOpen(true);
+  };
 
-      await worker.setParameters({
-        tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
-        preserve_interword_spaces: '1',
-        user_defined_dpi: '300',
-      });
+  const handleCloseStudy = () => {
+    setIsStudyOpen(false);
+    setStudyQueue([]);
+    setStudyIndex(0);
+    setSelectedStudyOption(null);
+  };
 
-      const { data } = await worker.recognize(
-        fileObject,
-        {},
-        {
-          text: true,
-          blocks: true,
-          hocr: true,
-          tsv: true,
-        },
-      );
+  const handleSelectStudyOption = (option) => {
+    if (selectedStudyOption !== null) return;
+    setSelectedStudyOption(option);
+  };
 
-      const normalized = normalizeOcrBoxes(data);
-      const fallbackImage = imageRef.current;
-      const fallbackBoxes = buildApproximateLineBoxes(
-        data?.text,
-        fallbackImage?.naturalWidth ?? 0,
-        fallbackImage?.naturalHeight ?? 0,
-      );
-      const finalBoxes = normalized.boxes.length > 0 ? normalized.boxes : fallbackBoxes;
-      const finalSource = normalized.boxes.length > 0 ? normalized.source : 'approx-line';
+  const handleContinueStudy = () => {
+    const entry = studyQueue[studyIndex];
+    const knewIt = selectedStudyOption === entry.correctAnswer;
 
-      setOcrText(data?.text ?? '');
-      setBoxes(finalBoxes);
-      setBoxSource(finalBoxes.length > 0 ? finalSource : normalized.source);
+    setSavedCards((currentCards) =>
+      currentCards.map((card) => (card.id === entry.cardId ? gradeCard(card, knewIt) : card)),
+    );
 
-      if (finalBoxes.length > 0) {
-        setStatus(
-          `${finalBoxes.length} clickable boxes ready (${finalSource}).`,
-        );
-      } else {
-        setStatus('Text was read but Tesseract did not produce coordinates.');
-      }
-    } catch (error) {
-      console.error(error);
-      setStatus(`OCR error: ${error?.message ?? 'Unknown error'}`);
-    } finally {
-      if (worker) await worker.terminate();
-      setIsProcessing(false);
-    }
+    // A wrong answer resets the card's due date to tomorrow (real spacing),
+    // but is also re-appended to *this* session's queue so it gets one more
+    // pass before the session ends.
+    setStudyQueue((currentQueue) => (knewIt ? currentQueue : [...currentQueue, entry]));
+    setStudyIndex((currentIndex) => currentIndex + 1);
+    setSelectedStudyOption(null);
   };
 
   return (
@@ -752,55 +1248,123 @@ function App() {
             <p style={styles.subtitle}>Tap a word or line in the photo.</p>
           </div>
 
-          <label style={styles.fileButton}>
-            Upload Image
-            <input
-              type="file"
-              accept="image/*"
-              onChange={handleImageUpload}
-              style={styles.fileInput}
-            />
-          </label>
+          <div style={styles.headerActions}>
+            <button
+              type="button"
+              onClick={toggleTheme}
+              style={styles.themeToggleButton}
+              title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+              aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+            >
+              {theme === 'dark' ? <SunIcon /> : <MoonIcon />}
+            </button>
+
+            <label style={styles.fileButton}>
+              Add Page(s)
+              <input
+                type="file"
+                accept="image/*"
+                multiple
+                onChange={handleImageUpload}
+                style={styles.fileInput}
+              />
+            </label>
+          </div>
         </div>
+
+        {pages.length > 0 && (
+          <div style={styles.pageQueueRow}>
+            {pages.map((page, index) => (
+              <button
+                key={page.id}
+                type="button"
+                onClick={() => handleSwitchPage(page.id)}
+                title={page.name}
+                style={{
+                  ...styles.pageChip,
+                  ...(page.id === activePageId ? styles.pageChipActive : {}),
+                }}
+              >
+                <span>Page {index + 1}</span>
+                <span style={styles.pageChipStatus}>
+                  {page.status === 'processing'
+                    ? `${page.progress}%`
+                    : page.status === 'done'
+                      ? 'Ready'
+                      : page.status === 'error'
+                        ? 'Error'
+                        : 'Queued'}
+                </span>
+                <span
+                  role="button"
+                  tabIndex={0}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    handleRemovePage(page.id);
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      handleRemovePage(page.id);
+                    }
+                  }}
+                  style={styles.pageChipRemove}
+                  aria-label={`Remove page ${index + 1}`}
+                >
+                  ×
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
 
         <div style={styles.statusRow}>
-          <span>{status}</span>
-          {isProcessing && <strong>{progress}%</strong>}
+          <span>
+            {pages.length === 0
+              ? 'Upload a photo of a book page.'
+              : (activePage?.statusMessage ?? 'Select a page.')}
+          </span>
+          {activePage?.status === 'processing' && <strong>{activePage.progress}%</strong>}
         </div>
 
-        {isProcessing && (
+        {activePage?.status === 'processing' && (
           <div style={styles.progressTrack} aria-label="OCR progress">
-            <div style={{ ...styles.progressBar, width: `${progress}%` }} />
+            <div style={{ ...styles.progressBar, width: `${activePage.progress}%` }} />
           </div>
         )}
 
         <div style={styles.contentGrid}>
           <div style={styles.imageStage}>
-            {!image && <div style={styles.placeholder}>No image selected yet.</div>}
+            {!activePage && <div style={styles.placeholder}>No image selected yet.</div>}
 
-            {image && (
+            {activePage && (
               <div
                 style={{
                   ...styles.imageWrap,
-                  width: metrics.naturalWidth
-                    ? `min(100%, ${metrics.naturalWidth}px)`
+                  width: activePage.metrics.naturalWidth
+                    ? `min(100%, ${activePage.metrics.naturalWidth}px)`
                     : '100%',
                 }}
               >
                 <img
                   ref={imageRef}
-                  src={image}
+                  src={activePage.imageUrl}
                   alt="Uploaded page for OCR"
                   onLoad={() => {
                     const imageElement = imageRef.current;
                     if (!imageElement) return;
 
-                    setMetrics({
+                    const dims = {
                       naturalWidth: imageElement.naturalWidth || 0,
                       naturalHeight: imageElement.naturalHeight || 0,
-                      renderedWidth: imageElement.clientWidth || 0,
-                      renderedHeight: imageElement.clientHeight || 0,
-                    });
+                    };
+
+                    updatePages((currentPages) =>
+                      currentPages.map((page) =>
+                        page.id === activePage.id ? { ...page, metrics: dims } : page,
+                      ),
+                    );
                   }}
                   style={styles.image}
                 />
@@ -810,13 +1374,13 @@ function App() {
                     <button
                       key={box.id}
                       type="button"
+                      className="ocr-box"
                       title={box.text}
                       aria-label={`Select text: ${box.text}`}
                       onClick={() => handleBoxClick(box, box.index)}
                       style={{
                         ...styles.box,
-                        ...(box.isRangeStart ? styles.rangeStartBox : {}),
-                        ...(box.isInSelectedRange ? styles.rangeSelectedBox : {}),
+                        ...(box.isHighlighted ? styles.highlightedBox : {}),
                         ...box.style,
                       }}
                     />
@@ -867,7 +1431,29 @@ function App() {
                   )}
                 </div>
               )}
-              <strong style={styles.selected}>{selectedText ?? '...'}</strong>
+              <textarea
+                value={selectedText ?? ''}
+                onChange={(event) => setSelectedText(event.target.value)}
+                placeholder="..."
+                rows={2}
+                style={styles.selectedInput}
+              />
+              <div style={styles.selectedFooter}>
+                <span style={styles.selectedHint}>
+                  Edit the text above if OCR got it wrong, then retranslate.
+                </span>
+                <button
+                  type="button"
+                  onClick={handleRetranslate}
+                  disabled={!selectedText || isTranslating}
+                  style={{
+                    ...styles.retranslateButton,
+                    ...(!selectedText || isTranslating ? styles.disabledButton : {}),
+                  }}
+                >
+                  Retranslate
+                </button>
+              </div>
             </div>
 
             <div style={styles.translationBlock}>
@@ -903,11 +1489,44 @@ function App() {
                   </select>
                 </label>
               </div>
-              <strong style={styles.translation}>
-                {isTranslating
-                  ? 'Translating...'
-                  : translatedText || 'The translation will appear here once a word is selected.'}
-              </strong>
+              <textarea
+                value={translatedText}
+                onChange={(event) => setTranslatedText(event.target.value)}
+                placeholder={
+                  isTranslating
+                    ? 'Translating...'
+                    : 'The translation will appear here once a word is selected.'
+                }
+                disabled={isTranslating}
+                rows={2}
+                style={{
+                  ...styles.translationInput,
+                  ...(isTranslating ? styles.disabledButton : {}),
+                }}
+              />
+              {!isTranslating &&
+                translations[targetLanguage]?.confidence !== null &&
+                translations[targetLanguage]?.confidence !== undefined &&
+                translations[targetLanguage].confidence < 0.3 && (
+                  <span style={styles.confidenceBadge}>
+                    Machine translation — please verify
+                  </span>
+                )}
+              {!isTranslating && translations[targetLanguage]?.alternates?.length > 0 && (
+                <div style={styles.alternatesRow}>
+                  <span style={styles.alternatesLabel}>Other matches:</span>
+                  {translations[targetLanguage].alternates.map((alternate) => (
+                    <button
+                      key={alternate}
+                      type="button"
+                      onClick={() => setTranslatedText(alternate)}
+                      style={styles.alternateChip}
+                    >
+                      {alternate}
+                    </button>
+                  ))}
+                </div>
+              )}
               <button
                 type="button"
                 onClick={handleSaveCard}
@@ -928,7 +1547,7 @@ function App() {
                     <span style={styles.translationItemText}>
                       {isTranslating
                         ? 'Waiting...'
-                        : translations[language.code] || '-'}
+                        : translations[language.code]?.text || '-'}
                     </span>
                   </div>
                 ))}
@@ -937,17 +1556,17 @@ function App() {
 
             <div style={styles.resultBlock}>
               <span style={styles.label}>Box source</span>
-              <strong style={styles.value}>{boxSource ?? 'Waiting'}</strong>
+              <strong style={styles.value}>{activePage?.boxSource ?? 'Waiting'}</strong>
             </div>
 
             <div style={styles.resultBlock}>
               <span style={styles.label}>Box count</span>
-              <strong style={styles.value}>{boxes.length}</strong>
+              <strong style={styles.value}>{activePage?.boxes.length ?? 0}</strong>
             </div>
 
             <div style={styles.textBlock}>
               <span style={styles.label}>Recognized text</span>
-              <p style={styles.ocrText}>{ocrText || 'The OCR result will appear here.'}</p>
+              <p style={styles.ocrText}>{activePage?.ocrText || 'The OCR result will appear here.'}</p>
             </div>
           </aside>
         </div>
@@ -963,6 +1582,28 @@ function App() {
             <div style={styles.savedStats}>
               <strong style={styles.savedCount}>{wordCards.length} words</strong>
               <strong style={styles.savedCount}>{sentenceCards.length} sentences</strong>
+              <strong style={styles.savedCount}>{dueCards.length} due for review</strong>
+              <select
+                value={studyDirection}
+                onChange={(event) => setStudyDirection(event.target.value)}
+                style={styles.studyDirectionSelect}
+                aria-label="Quiz direction"
+              >
+                <option value="original-to-translated">Quiz: Original → Translation</option>
+                <option value="translated-to-original">Quiz: Translation → Original</option>
+                <option value="mixed">Quiz: Mixed</option>
+              </select>
+              <button
+                type="button"
+                onClick={handleStartStudy}
+                disabled={dueCards.length === 0}
+                style={{
+                  ...styles.studyStartButton,
+                  ...(dueCards.length === 0 ? styles.disabledButton : {}),
+                }}
+              >
+                Start Study
+              </button>
             </div>
           </div>
 
@@ -983,7 +1624,7 @@ function App() {
                 ) : (
                   <div style={styles.cardsGrid}>
                     {wordCards.map((card) => (
-                      <Flashcard key={card.id} card={card} onDelete={handleDeleteCard} />
+                      <Flashcard key={card.id} card={card} onDelete={handleDeleteCard} styles={styles} />
                     ))}
                   </div>
                 )}
@@ -1000,7 +1641,7 @@ function App() {
                 ) : (
                   <div style={{ ...styles.cardsGrid, ...styles.sentenceCardsGrid }}>
                     {sentenceCards.map((card) => (
-                      <Flashcard key={card.id} card={card} onDelete={handleDeleteCard} />
+                      <Flashcard key={card.id} card={card} onDelete={handleDeleteCard} styles={styles} />
                     ))}
                   </div>
                 )}
@@ -1009,487 +1650,846 @@ function App() {
           )}
         </section>
       </section>
+
+      {isStudyOpen && (
+        <div style={styles.studyOverlay} role="dialog" aria-modal="true" aria-label="Study session">
+          <div style={styles.studyModal}>
+            {currentStudyEntry ? (
+              <>
+                <div style={styles.studyHeader}>
+                  <span style={styles.studyProgress}>
+                    {studyIndex + 1} / {studyQueue.length}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCloseStudy}
+                    style={styles.studyCloseButton}
+                    aria-label="Close study session"
+                  >
+                    ×
+                  </button>
+                </div>
+
+                <div style={styles.studyCardBody}>
+                  <span style={styles.cardLanguage}>
+                    {currentStudyEntry.cardType === 'sentence' ? 'Sentence/Phrase' : 'Word'} -{' '}
+                    {getLanguageLabel(currentStudyEntry.promptLanguage)}
+                  </span>
+                  <strong style={styles.studyCardText}>{currentStudyEntry.promptText}</strong>
+                  <span style={styles.cardHint}>
+                    Choose the correct {getLanguageLabel(currentStudyEntry.answerLanguage)} answer
+                  </span>
+                </div>
+
+                <div style={styles.studyOptionsGrid}>
+                  {currentStudyEntry.options.map((option) => {
+                    const isSelected = selectedStudyOption === option;
+                    const isCorrectOption = option === currentStudyEntry.correctAnswer;
+                    const showResult = selectedStudyOption !== null;
+
+                    return (
+                      <button
+                        key={option}
+                        type="button"
+                        onClick={() => handleSelectStudyOption(option)}
+                        disabled={showResult}
+                        style={{
+                          ...styles.studyOptionButton,
+                          ...(showResult && isCorrectOption ? styles.studyOptionCorrect : {}),
+                          ...(showResult && isSelected && !isCorrectOption
+                            ? styles.studyOptionWrong
+                            : {}),
+                        }}
+                      >
+                        {option}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {selectedStudyOption !== null && (
+                  <button
+                    type="button"
+                    onClick={handleContinueStudy}
+                    style={styles.studyContinueButton}
+                  >
+                    {studyIndex + 1 < studyQueue.length ? 'Next' : 'Finish'}
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                <p style={styles.studyDoneText}>
+                  All caught up! No cards are due for review right now.
+                </p>
+                <button type="button" onClick={handleCloseStudy} style={styles.studyCloseWideButton}>
+                  Close
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
     </main>
   );
 }
 
-const styles = {
-  page: {
-    minHeight: '100vh',
-    margin: 0,
-    padding: 24,
-    boxSizing: 'border-box',
-    background: '#f5f7fb',
-    color: '#172033',
-    fontFamily:
-      'Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
-  },
-  panel: {
-    width: 'min(1180px, 100%)',
-    margin: '0 auto',
-  },
-  header: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 16,
-    marginBottom: 18,
-  },
-  title: {
-    margin: 0,
-    fontSize: 28,
-    lineHeight: 1.15,
-  },
-  subtitle: {
-    margin: '6px 0 0',
-    color: '#5c667a',
-    fontSize: 15,
-  },
-  fileButton: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    minHeight: 42,
-    padding: '0 16px',
-    borderRadius: 8,
-    background: '#175ddc',
-    color: '#fff',
-    fontWeight: 700,
-    cursor: 'pointer',
-  },
-  fileInput: {
-    display: 'none',
-  },
-  statusRow: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
-    minHeight: 28,
-    color: '#35405a',
-    fontSize: 14,
-  },
-  progressTrack: {
-    height: 8,
-    margin: '8px 0 18px',
-    overflow: 'hidden',
-    borderRadius: 999,
-    background: '#dce3ef',
-  },
-  progressBar: {
-    height: '100%',
-    background: '#175ddc',
-    transition: 'width 180ms ease',
-  },
-  contentGrid: {
-    display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 420px), 1fr))',
-    gap: 20,
-    alignItems: 'start',
-  },
-  imageStage: {
-    minHeight: 360,
-    padding: 14,
-    border: '1px solid #d9e0eb',
-    borderRadius: 8,
-    background: '#fff',
-    overflow: 'hidden',
-  },
-  placeholder: {
-    display: 'grid',
-    minHeight: 330,
-    placeItems: 'center',
-    color: '#68758c',
-    border: '1px dashed #b8c2d2',
-    borderRadius: 8,
-  },
-  imageWrap: {
-    position: 'relative',
-    display: 'block',
-    maxWidth: '100%',
-    lineHeight: 0,
-    margin: '0 auto',
-  },
-  image: {
-    display: 'block',
-    width: '100%',
-    height: 'auto',
-    userSelect: 'none',
-  },
-  overlay: {
-    position: 'absolute',
-    inset: 0,
-    pointerEvents: 'none',
-  },
-  box: {
-    position: 'absolute',
-    minWidth: 4,
-    minHeight: 4,
-    padding: 0,
-    border: '2px solid rgba(220, 38, 38, 0.9)',
-    borderRadius: 2,
-    background: 'rgba(220, 38, 38, 0.12)',
-    cursor: 'pointer',
-    pointerEvents: 'auto',
-    boxSizing: 'border-box',
-    touchAction: 'manipulation',
-  },
-  rangeStartBox: {
-    border: '2px solid rgba(23, 93, 220, 0.95)',
-    background: 'rgba(23, 93, 220, 0.18)',
-  },
-  rangeSelectedBox: {
-    border: '2px solid rgba(23, 93, 220, 0.95)',
-    background: 'rgba(23, 93, 220, 0.24)',
-  },
-  sidebar: {
-    display: 'grid',
-    gap: 12,
-  },
-  resultBlock: {
-    padding: 14,
-    border: '1px solid #d9e0eb',
-    borderRadius: 8,
-    background: '#fff',
-  },
-  textBlock: {
-    padding: 14,
-    border: '1px solid #d9e0eb',
-    borderRadius: 8,
-    background: '#fff',
-  },
-  translationBlock: {
-    padding: 14,
-    border: '1px solid #b8d6c2',
-    borderRadius: 8,
-    background: '#f1fbf4',
-  },
-  languageControls: {
-    display: 'grid',
-    gridTemplateColumns: '1fr 1fr',
-    gap: 8,
-    marginBottom: 12,
-  },
-  languageControl: {
-    display: 'grid',
-    gap: 5,
-  },
-  languageLabel: {
-    color: '#4f6258',
-    fontSize: 11,
-    fontWeight: 700,
-    textTransform: 'uppercase',
-  },
-  select: {
-    width: '100%',
-    minHeight: 36,
-    padding: '0 8px',
-    border: '1px solid #a7c7b3',
-    borderRadius: 6,
-    background: '#fff',
-    color: '#172033',
-    fontSize: 14,
-  },
-  label: {
-    display: 'block',
-    marginBottom: 8,
-    color: '#68758c',
-    fontSize: 12,
-    fontWeight: 700,
-    textTransform: 'uppercase',
-  },
-  selected: {
-    display: 'block',
-    minHeight: 28,
-    fontSize: 24,
-    lineHeight: 1.2,
-    overflowWrap: 'anywhere',
-  },
-  selectionControls: {
-    display: 'grid',
-    gridTemplateColumns: '1fr 1fr',
-    gap: 8,
-    marginBottom: 10,
-  },
-  selectionButton: {
-    minHeight: 34,
-    border: '1px solid #cbd7e8',
-    borderRadius: 7,
-    background: '#fff',
-    color: '#35405a',
-    fontSize: 13,
-    fontWeight: 800,
-    cursor: 'pointer',
-  },
-  activeSelectionButton: {
-    border: '1px solid #175ddc',
-    background: '#175ddc',
-    color: '#fff',
-  },
-  rangeHelp: {
-    display: 'grid',
-    gap: 8,
-    marginBottom: 10,
-    padding: 9,
-    borderRadius: 7,
-    background: '#eef5ff',
-    color: '#35405a',
-    fontSize: 12,
-    lineHeight: 1.35,
-  },
-  clearRangeButton: {
-    justifySelf: 'start',
-    minHeight: 28,
-    padding: '0 10px',
-    border: '1px solid #b8c7df',
-    borderRadius: 6,
-    background: '#fff',
-    color: '#35405a',
-    fontSize: 12,
-    fontWeight: 800,
-    cursor: 'pointer',
-  },
-  value: {
-    display: 'block',
-    fontSize: 18,
-  },
-  translation: {
-    display: 'block',
-    minHeight: 28,
-    color: '#17643a',
-    fontSize: 21,
-    lineHeight: 1.25,
-    overflowWrap: 'anywhere',
-  },
-  saveCardButton: {
-    width: '100%',
-    minHeight: 40,
-    marginTop: 12,
-    border: 0,
-    borderRadius: 8,
-    background: '#17643a',
-    color: '#fff',
-    fontSize: 14,
-    fontWeight: 800,
-    cursor: 'pointer',
-  },
-  disabledButton: {
-    opacity: 0.48,
-    cursor: 'not-allowed',
-  },
-  translationList: {
-    display: 'grid',
-    gap: 8,
-    marginTop: 12,
-  },
-  translationItem: {
-    display: 'grid',
-    gap: 3,
-    padding: 9,
-    border: '1px solid #d3e6d9',
-    borderRadius: 6,
-    background: '#fff',
-  },
-  translationItemLabel: {
-    color: '#4f6258',
-    fontSize: 11,
-    fontWeight: 700,
-    textTransform: 'uppercase',
-  },
-  translationItemText: {
-    color: '#23352b',
-    fontSize: 14,
-    lineHeight: 1.35,
-    overflowWrap: 'anywhere',
-  },
-  ocrText: {
-    maxHeight: 280,
-    margin: 0,
-    overflow: 'auto',
-    whiteSpace: 'pre-wrap',
-    color: '#35405a',
-    lineHeight: 1.5,
-  },
-  savedSection: {
-    marginTop: 22,
-    padding: 16,
-    border: '1px solid #d9e0eb',
-    borderRadius: 8,
-    background: '#fff',
-  },
-  savedHeader: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
-    marginBottom: 14,
-  },
-  savedTitle: {
-    margin: 0,
-    fontSize: 22,
-    lineHeight: 1.2,
-  },
-  savedSubtitle: {
-    margin: '5px 0 0',
-    color: '#68758c',
-    fontSize: 14,
-  },
-  savedCount: {
-    flex: '0 0 auto',
-    padding: '7px 10px',
-    borderRadius: 999,
-    background: '#eef3fb',
-    color: '#35405a',
-    fontSize: 13,
-  },
-  savedStats: {
-    display: 'flex',
-    flexWrap: 'wrap',
-    justifyContent: 'flex-end',
-    gap: 8,
-  },
-  emptyCards: {
-    display: 'grid',
-    minHeight: 118,
-    placeItems: 'center',
-    border: '1px dashed #b8c2d2',
-    borderRadius: 8,
-    color: '#68758c',
-    textAlign: 'center',
-  },
-  cardSections: {
-    display: 'grid',
-    gap: 18,
-  },
-  cardGroup: {
-    display: 'grid',
-    gap: 10,
-  },
-  cardGroupHeader: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 10,
-    paddingBottom: 8,
-    borderBottom: '1px solid #e3e9f2',
-  },
-  cardGroupTitle: {
-    margin: 0,
-    fontSize: 17,
-    lineHeight: 1.25,
-  },
-  cardGroupCount: {
-    display: 'inline-grid',
-    minWidth: 28,
-    height: 28,
-    placeItems: 'center',
-    borderRadius: 999,
-    background: '#f1fbf4',
-    color: '#17643a',
-    fontSize: 13,
-    fontWeight: 800,
-  },
-  emptyCategory: {
-    display: 'grid',
-    minHeight: 86,
-    placeItems: 'center',
-    border: '1px dashed #d0d8e5',
-    borderRadius: 8,
-    color: '#68758c',
-    textAlign: 'center',
-  },
-  cardsGrid: {
-    display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))',
-    gap: 14,
-  },
-  sentenceCardsGrid: {
-    gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))',
-  },
-  cardPerspective: {
-    height: 168,
-    perspective: 1000,
-    cursor: 'pointer',
-    outline: 'none',
-  },
-  sentenceCardPerspective: {
-    height: 210,
-  },
-  flashcardInner: {
-    position: 'relative',
-    width: '100%',
-    height: '100%',
-    transition: 'transform 420ms ease',
-    transformStyle: 'preserve-3d',
-  },
-  flashcardFace: {
-    position: 'absolute',
-    inset: 0,
-    display: 'grid',
-    gridTemplateRows: 'auto 1fr auto',
-    alignItems: 'center',
-    padding: 14,
-    borderRadius: 8,
-    backfaceVisibility: 'hidden',
-    boxShadow: '0 10px 24px rgba(23, 32, 51, 0.12)',
-    overflow: 'hidden',
-  },
-  flashcardFront: {
-    border: '1px solid #cbd7e8',
-    background: '#f8fbff',
-  },
-  flashcardBack: {
-    border: '1px solid #a8ceb6',
-    background: '#f1fbf4',
-    transform: 'rotateY(180deg)',
-  },
-  deleteCardButton: {
-    position: 'absolute',
-    top: 8,
-    right: 8,
-    display: 'grid',
-    width: 26,
-    height: 26,
-    placeItems: 'center',
-    border: '1px solid rgba(23, 32, 51, 0.16)',
-    borderRadius: 999,
-    background: '#fff',
-    color: '#5c667a',
-    fontSize: 14,
-    fontWeight: 900,
-    lineHeight: 1,
-    cursor: 'pointer',
-    zIndex: 2,
-  },
-  cardLanguage: {
-    justifySelf: 'start',
-    padding: '4px 8px',
-    borderRadius: 999,
-    background: 'rgba(23, 93, 220, 0.1)',
-    color: '#175ddc',
-    fontSize: 11,
-    fontWeight: 800,
-    textTransform: 'uppercase',
-  },
-  cardMainText: {
-    display: 'block',
-    width: '100%',
-    padding: '12px 4px',
-    color: '#172033',
-    fontSize: 24,
-    lineHeight: 1.15,
-    textAlign: 'center',
-    overflowWrap: 'anywhere',
-  },
-  sentenceCardText: {
-    fontSize: 18,
-    lineHeight: 1.35,
-  },
-  cardHint: {
-    color: '#68758c',
-    fontSize: 12,
-    textAlign: 'center',
-  },
-};
+function createStyles(c) {
+  return {
+    page: {
+      minHeight: '100vh',
+      margin: 0,
+      padding: 24,
+      boxSizing: 'border-box',
+      background: c.pageBg,
+      color: c.text,
+      fontFamily:
+        'Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+      transition: 'background 180ms ease, color 180ms ease',
+    },
+    panel: {
+      width: 'min(1180px, 100%)',
+      margin: '0 auto',
+    },
+    header: {
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 16,
+      marginBottom: 18,
+    },
+    headerActions: {
+      display: 'flex',
+      alignItems: 'center',
+      gap: 10,
+    },
+    themeToggleButton: {
+      display: 'inline-flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      width: 42,
+      height: 42,
+      border: `1px solid ${c.border}`,
+      borderRadius: 8,
+      background: c.surface,
+      color: c.text,
+      cursor: 'pointer',
+    },
+    title: {
+      margin: 0,
+      fontSize: 28,
+      lineHeight: 1.15,
+    },
+    subtitle: {
+      margin: '6px 0 0',
+      color: c.textMuted,
+      fontSize: 15,
+    },
+    fileButton: {
+      display: 'inline-flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      minHeight: 42,
+      padding: '0 16px',
+      borderRadius: 8,
+      background: c.accent,
+      color: c.accentText,
+      fontWeight: 700,
+      cursor: 'pointer',
+    },
+    fileInput: {
+      display: 'none',
+    },
+    pageQueueRow: {
+      display: 'flex',
+      flexWrap: 'wrap',
+      gap: 8,
+      marginBottom: 14,
+    },
+    pageChip: {
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: 8,
+      minHeight: 32,
+      padding: '0 10px',
+      border: `1px solid ${c.border}`,
+      borderRadius: 999,
+      background: c.surface,
+      color: c.textSecondary,
+      fontSize: 12,
+      fontWeight: 700,
+      cursor: 'pointer',
+    },
+    pageChipActive: {
+      border: `1px solid ${c.accent}`,
+      background: c.accentTint,
+      color: c.accent,
+    },
+    pageChipStatus: {
+      color: c.textMuted,
+      fontSize: 11,
+      fontWeight: 800,
+      textTransform: 'uppercase',
+    },
+    pageChipRemove: {
+      display: 'inline-grid',
+      width: 16,
+      height: 16,
+      placeItems: 'center',
+      borderRadius: 999,
+      color: c.textMuted,
+      fontSize: 13,
+      lineHeight: 1,
+      cursor: 'pointer',
+    },
+    statusRow: {
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 12,
+      minHeight: 28,
+      color: c.textSecondary,
+      fontSize: 14,
+    },
+    progressTrack: {
+      height: 8,
+      margin: '8px 0 18px',
+      overflow: 'hidden',
+      borderRadius: 999,
+      background: c.trackBg,
+    },
+    progressBar: {
+      height: '100%',
+      background: c.accent,
+      transition: 'width 180ms ease',
+    },
+    contentGrid: {
+      display: 'grid',
+      gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 420px), 1fr))',
+      gap: 20,
+      alignItems: 'start',
+    },
+    imageStage: {
+      minHeight: 360,
+      padding: 14,
+      border: `1px solid ${c.border}`,
+      borderRadius: 8,
+      background: c.surface,
+      overflow: 'hidden',
+    },
+    placeholder: {
+      display: 'grid',
+      minHeight: 330,
+      placeItems: 'center',
+      color: c.textMuted,
+      border: `1px dashed ${c.placeholderBorder}`,
+      borderRadius: 8,
+    },
+    imageWrap: {
+      position: 'relative',
+      display: 'block',
+      maxWidth: '100%',
+      lineHeight: 0,
+      margin: '0 auto',
+    },
+    image: {
+      display: 'block',
+      width: '100%',
+      height: 'auto',
+      userSelect: 'none',
+    },
+    overlay: {
+      position: 'absolute',
+      inset: 0,
+      pointerEvents: 'none',
+    },
+    box: {
+      position: 'absolute',
+      minWidth: 4,
+      minHeight: 4,
+      padding: 0,
+      border: '2px solid transparent',
+      borderRadius: 2,
+      background: 'transparent',
+      cursor: 'pointer',
+      pointerEvents: 'auto',
+      boxSizing: 'border-box',
+      touchAction: 'manipulation',
+    },
+    highlightedBox: {
+      border: `2px solid ${c.accent}`,
+      background: c.rangeSelectedBg,
+    },
+    sidebar: {
+      display: 'grid',
+      gap: 12,
+    },
+    resultBlock: {
+      padding: 14,
+      border: `1px solid ${c.border}`,
+      borderRadius: 8,
+      background: c.surface,
+    },
+    textBlock: {
+      padding: 14,
+      border: `1px solid ${c.border}`,
+      borderRadius: 8,
+      background: c.surface,
+    },
+    translationBlock: {
+      padding: 14,
+      border: `1px solid ${c.successBorder}`,
+      borderRadius: 8,
+      background: c.successTint,
+    },
+    languageControls: {
+      display: 'grid',
+      gridTemplateColumns: '1fr 1fr',
+      gap: 8,
+      marginBottom: 12,
+    },
+    languageControl: {
+      display: 'grid',
+      gap: 5,
+    },
+    languageLabel: {
+      color: c.successMutedText,
+      fontSize: 11,
+      fontWeight: 700,
+      textTransform: 'uppercase',
+    },
+    select: {
+      width: '100%',
+      minHeight: 36,
+      padding: '0 8px',
+      border: `1px solid ${c.inputBorder}`,
+      borderRadius: 6,
+      background: c.surface,
+      color: c.text,
+      fontSize: 14,
+    },
+    label: {
+      display: 'block',
+      marginBottom: 8,
+      color: c.textMuted,
+      fontSize: 12,
+      fontWeight: 700,
+      textTransform: 'uppercase',
+    },
+    selectedInput: {
+      display: 'block',
+      width: '100%',
+      minHeight: 56,
+      padding: '8px 10px',
+      border: `1px solid ${c.borderStrong}`,
+      borderRadius: 6,
+      background: c.surface,
+      color: c.text,
+      fontSize: 20,
+      lineHeight: 1.25,
+      fontFamily: 'inherit',
+      resize: 'vertical',
+      boxSizing: 'border-box',
+    },
+    selectedFooter: {
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 10,
+      marginTop: 8,
+    },
+    selectedHint: {
+      color: c.textMuted,
+      fontSize: 11,
+      lineHeight: 1.3,
+    },
+    retranslateButton: {
+      flex: '0 0 auto',
+      minHeight: 28,
+      padding: '0 12px',
+      border: `1px solid ${c.borderStrong}`,
+      borderRadius: 6,
+      background: c.surface,
+      color: c.textSecondary,
+      fontSize: 12,
+      fontWeight: 800,
+      cursor: 'pointer',
+    },
+    selectionControls: {
+      display: 'grid',
+      gridTemplateColumns: '1fr 1fr',
+      gap: 8,
+      marginBottom: 10,
+    },
+    selectionButton: {
+      minHeight: 34,
+      border: `1px solid ${c.borderStrong}`,
+      borderRadius: 7,
+      background: c.surface,
+      color: c.textSecondary,
+      fontSize: 13,
+      fontWeight: 800,
+      cursor: 'pointer',
+    },
+    activeSelectionButton: {
+      border: `1px solid ${c.accent}`,
+      background: c.accent,
+      color: c.accentText,
+    },
+    rangeHelp: {
+      display: 'grid',
+      gap: 8,
+      marginBottom: 10,
+      padding: 9,
+      borderRadius: 7,
+      background: c.accentTint,
+      color: c.textSecondary,
+      fontSize: 12,
+      lineHeight: 1.35,
+    },
+    clearRangeButton: {
+      justifySelf: 'start',
+      minHeight: 28,
+      padding: '0 10px',
+      border: `1px solid ${c.borderStrong}`,
+      borderRadius: 6,
+      background: c.surface,
+      color: c.textSecondary,
+      fontSize: 12,
+      fontWeight: 800,
+      cursor: 'pointer',
+    },
+    value: {
+      display: 'block',
+      fontSize: 18,
+    },
+    translationInput: {
+      display: 'block',
+      width: '100%',
+      minHeight: 52,
+      padding: '8px 10px',
+      border: `1px solid ${c.successBorder}`,
+      borderRadius: 6,
+      background: c.surface,
+      color: c.success,
+      fontSize: 20,
+      lineHeight: 1.25,
+      fontFamily: 'inherit',
+      fontWeight: 700,
+      resize: 'vertical',
+      boxSizing: 'border-box',
+    },
+    confidenceBadge: {
+      display: 'inline-block',
+      marginTop: 8,
+      padding: '4px 9px',
+      border: `1px solid ${c.warningBorder}`,
+      borderRadius: 999,
+      background: c.warningTint,
+      color: c.warningText,
+      fontSize: 11,
+      fontWeight: 800,
+    },
+    alternatesRow: {
+      display: 'flex',
+      flexWrap: 'wrap',
+      alignItems: 'center',
+      gap: 6,
+      marginTop: 8,
+    },
+    alternatesLabel: {
+      color: c.textMuted,
+      fontSize: 11,
+      fontWeight: 700,
+      textTransform: 'uppercase',
+    },
+    alternateChip: {
+      minHeight: 26,
+      padding: '0 10px',
+      border: `1px solid ${c.successBorder}`,
+      borderRadius: 999,
+      background: c.surface,
+      color: c.success,
+      fontSize: 12,
+      fontWeight: 700,
+      cursor: 'pointer',
+    },
+    saveCardButton: {
+      width: '100%',
+      minHeight: 40,
+      marginTop: 12,
+      border: 0,
+      borderRadius: 8,
+      background: c.success,
+      color: c.successText,
+      fontSize: 14,
+      fontWeight: 800,
+      cursor: 'pointer',
+    },
+    disabledButton: {
+      opacity: 0.48,
+      cursor: 'not-allowed',
+    },
+    translationList: {
+      display: 'grid',
+      gap: 8,
+      marginTop: 12,
+    },
+    translationItem: {
+      display: 'grid',
+      gap: 3,
+      padding: 9,
+      border: `1px solid ${c.successBorder}`,
+      borderRadius: 6,
+      background: c.surface,
+    },
+    translationItemLabel: {
+      color: c.successMutedText,
+      fontSize: 11,
+      fontWeight: 700,
+      textTransform: 'uppercase',
+    },
+    translationItemText: {
+      color: c.successTextStrong,
+      fontSize: 14,
+      lineHeight: 1.35,
+      overflowWrap: 'anywhere',
+    },
+    ocrText: {
+      maxHeight: 280,
+      margin: 0,
+      overflow: 'auto',
+      whiteSpace: 'pre-wrap',
+      color: c.textSecondary,
+      lineHeight: 1.5,
+    },
+    savedSection: {
+      marginTop: 22,
+      padding: 16,
+      border: `1px solid ${c.border}`,
+      borderRadius: 8,
+      background: c.surface,
+    },
+    savedHeader: {
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 12,
+      marginBottom: 14,
+    },
+    savedTitle: {
+      margin: 0,
+      fontSize: 22,
+      lineHeight: 1.2,
+    },
+    savedSubtitle: {
+      margin: '5px 0 0',
+      color: c.textMuted,
+      fontSize: 14,
+    },
+    savedCount: {
+      flex: '0 0 auto',
+      padding: '7px 10px',
+      borderRadius: 999,
+      background: c.accentTintStrong,
+      color: c.textSecondary,
+      fontSize: 13,
+    },
+    savedStats: {
+      display: 'flex',
+      flexWrap: 'wrap',
+      justifyContent: 'flex-end',
+      gap: 8,
+    },
+    emptyCards: {
+      display: 'grid',
+      minHeight: 118,
+      placeItems: 'center',
+      border: `1px dashed ${c.placeholderBorder}`,
+      borderRadius: 8,
+      color: c.textMuted,
+      textAlign: 'center',
+    },
+    cardSections: {
+      display: 'grid',
+      gap: 18,
+    },
+    cardGroup: {
+      display: 'grid',
+      gap: 10,
+    },
+    cardGroupHeader: {
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 10,
+      paddingBottom: 8,
+      borderBottom: `1px solid ${c.dividerSoft}`,
+    },
+    cardGroupTitle: {
+      margin: 0,
+      fontSize: 17,
+      lineHeight: 1.25,
+    },
+    cardGroupCount: {
+      display: 'inline-grid',
+      minWidth: 28,
+      height: 28,
+      placeItems: 'center',
+      borderRadius: 999,
+      background: c.successTint,
+      color: c.success,
+      fontSize: 13,
+      fontWeight: 800,
+    },
+    emptyCategory: {
+      display: 'grid',
+      minHeight: 86,
+      placeItems: 'center',
+      border: `1px dashed ${c.emptyBorder}`,
+      borderRadius: 8,
+      color: c.textMuted,
+      textAlign: 'center',
+    },
+    cardsGrid: {
+      display: 'grid',
+      gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))',
+      gap: 14,
+    },
+    sentenceCardsGrid: {
+      gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))',
+    },
+    cardPerspective: {
+      height: 190,
+      perspective: 1000,
+      cursor: 'pointer',
+      outline: 'none',
+    },
+    sentenceCardPerspective: {
+      height: 228,
+    },
+    flashcardInner: {
+      position: 'relative',
+      width: '100%',
+      height: '100%',
+      transition: 'transform 420ms ease',
+      transformStyle: 'preserve-3d',
+    },
+    flashcardFace: {
+      position: 'absolute',
+      inset: 0,
+      display: 'grid',
+      gridTemplateRows: 'auto 1fr auto',
+      alignItems: 'center',
+      padding: 14,
+      borderRadius: 8,
+      backfaceVisibility: 'hidden',
+      boxShadow: `0 10px 24px ${c.shadow}`,
+      overflow: 'hidden',
+    },
+    flashcardFront: {
+      border: `1px solid ${c.borderStrong}`,
+      background: c.flashcardFrontBg,
+    },
+    flashcardBack: {
+      border: `1px solid ${c.successBorder}`,
+      background: c.successTint,
+      transform: 'rotateY(180deg)',
+    },
+    deleteCardButton: {
+      position: 'absolute',
+      top: 8,
+      right: 8,
+      display: 'grid',
+      width: 26,
+      height: 26,
+      placeItems: 'center',
+      border: `1px solid ${c.deleteBorder}`,
+      borderRadius: 999,
+      background: c.surface,
+      color: c.textMuted,
+      fontSize: 14,
+      fontWeight: 900,
+      lineHeight: 1,
+      cursor: 'pointer',
+      zIndex: 2,
+    },
+    cardLanguage: {
+      justifySelf: 'start',
+      padding: '4px 8px',
+      borderRadius: 999,
+      background: c.accentSoft,
+      color: c.accent,
+      fontSize: 11,
+      fontWeight: 800,
+      textTransform: 'uppercase',
+    },
+    cardMainText: {
+      display: 'block',
+      width: '100%',
+      padding: '12px 4px',
+      color: c.text,
+      fontSize: 24,
+      lineHeight: 1.15,
+      textAlign: 'center',
+      overflowWrap: 'anywhere',
+    },
+    sentenceCardText: {
+      fontSize: 18,
+      lineHeight: 1.35,
+    },
+    cardHint: {
+      color: c.textMuted,
+      fontSize: 12,
+      textAlign: 'center',
+    },
+    cardScheduleInfo: {
+      color: c.textMuted,
+      fontSize: 11,
+      textAlign: 'center',
+    },
+    studyStartButton: {
+      display: 'inline-flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      minHeight: 34,
+      padding: '0 14px',
+      border: 0,
+      borderRadius: 999,
+      background: c.accent,
+      color: c.accentText,
+      fontSize: 13,
+      fontWeight: 800,
+      cursor: 'pointer',
+    },
+    studyDirectionSelect: {
+      minHeight: 34,
+      padding: '0 8px',
+      border: `1px solid ${c.borderStrong}`,
+      borderRadius: 999,
+      background: c.surface,
+      color: c.textSecondary,
+      fontSize: 12,
+      fontWeight: 700,
+    },
+    studyOverlay: {
+      position: 'fixed',
+      inset: 0,
+      display: 'grid',
+      placeItems: 'center',
+      padding: 20,
+      background: 'rgba(0, 0, 0, 0.55)',
+      zIndex: 100,
+    },
+    studyModal: {
+      width: 'min(420px, 100%)',
+      display: 'grid',
+      gap: 16,
+      padding: 22,
+      border: `1px solid ${c.border}`,
+      borderRadius: 12,
+      background: c.surface,
+      boxShadow: `0 20px 45px ${c.shadow}`,
+    },
+    studyHeader: {
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+    },
+    studyProgress: {
+      color: c.textMuted,
+      fontSize: 13,
+      fontWeight: 700,
+    },
+    studyCloseButton: {
+      display: 'grid',
+      width: 28,
+      height: 28,
+      placeItems: 'center',
+      border: `1px solid ${c.border}`,
+      borderRadius: 999,
+      background: c.surface,
+      color: c.textMuted,
+      fontSize: 18,
+      lineHeight: 1,
+      cursor: 'pointer',
+    },
+    studyCardBody: {
+      display: 'grid',
+      gridTemplateRows: 'auto 1fr auto',
+      gap: 10,
+      minHeight: 160,
+      alignItems: 'center',
+      padding: 18,
+      border: `1px solid ${c.borderStrong}`,
+      borderRadius: 10,
+      background: c.flashcardFrontBg,
+      textAlign: 'center',
+    },
+    studyCardText: {
+      display: 'block',
+      padding: '10px 4px',
+      color: c.text,
+      fontSize: 26,
+      lineHeight: 1.25,
+      overflowWrap: 'anywhere',
+    },
+    studyOptionsGrid: {
+      display: 'grid',
+      gap: 10,
+    },
+    studyOptionButton: {
+      minHeight: 48,
+      padding: '10px 16px',
+      border: `1px solid ${c.borderStrong}`,
+      borderRadius: 8,
+      background: c.surface,
+      color: c.text,
+      fontSize: 15,
+      fontWeight: 700,
+      textAlign: 'center',
+      overflowWrap: 'anywhere',
+      cursor: 'pointer',
+    },
+    studyOptionCorrect: {
+      border: `1px solid ${c.success}`,
+      background: c.success,
+      color: c.successText,
+    },
+    studyOptionWrong: {
+      border: `1px solid ${c.danger}`,
+      background: c.danger,
+      color: c.dangerText,
+    },
+    studyContinueButton: {
+      minHeight: 44,
+      border: 0,
+      borderRadius: 8,
+      background: c.accent,
+      color: c.accentText,
+      fontSize: 14,
+      fontWeight: 800,
+      cursor: 'pointer',
+    },
+    studyDoneText: {
+      margin: 0,
+      color: c.text,
+      fontSize: 16,
+      lineHeight: 1.4,
+      textAlign: 'center',
+    },
+    studyCloseWideButton: {
+      width: '100%',
+      minHeight: 40,
+      border: `1px solid ${c.border}`,
+      borderRadius: 8,
+      background: c.surface,
+      color: c.textSecondary,
+      fontSize: 14,
+      fontWeight: 700,
+      cursor: 'pointer',
+    },
+  };
+}
 
 export default App;

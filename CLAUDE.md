@@ -1,0 +1,37 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+"kelime-karti" (Turkish for "word card") is an OCR flashcard app: the user uploads a photo of a book page, Tesseract.js OCRs it client-side, the user clicks a recognized word/line box on the image, the selection is translated via a free translation API, and the original/translation pair can be saved as a flippable flashcard. Everything runs in the browser — no backend.
+
+## Commands
+
+- `npm run dev` — start Vite dev server with HMR
+- `npm run build` — production build to `dist/`
+- `npm run lint` — run ESLint over the project
+- `npm run preview` — preview the production build locally
+
+There is no test suite configured in this repo.
+
+## Architecture
+
+The entire application logic lives in a single file: [src/App.jsx](src/App.jsx). There is no router, no component directory, and no state management library — just one `App` component plus a `Flashcard` component and a set of pure helper functions, all in one file. When making changes, keep this in mind rather than assuming logic is split across multiple files/directories.
+
+Key pieces inside `App.jsx`, in the order data flows through them:
+
+1. **OCR extraction** (`extractText`): Uses `tesseract.js`'s `createWorker` with `OEM.LSTM_ONLY` and `PSM.SINGLE_BLOCK`, recognizing both `eng` and `tur` (`OCR_LANGUAGES`). The worker is created and terminated per image (not reused).
+2. **Box normalization** (`normalizeOcrBoxes` and friends): Tesseract's result shape is inconsistent across versions/configs, so this code tries multiple sources in priority order — direct `data.words`, nested `data.blocks` (block→paragraph→line→word), parsed `data.tsv`, parsed `data.hocr` — falling back from word-level to line-level granularity, and finally to `buildApproximateLineBoxes` (evenly-spaced synthetic boxes based on line count) if Tesseract produced no coordinates at all. `boxSource` in the UI reflects which of these paths was used — useful for debugging OCR coordinate issues.
+3. **Click-to-select overlay**: Boxes are rendered as absolutely-positioned `<button>`s over the image, scaled from natural image pixel coordinates to percentages (see `overlayBoxes` in the `App` component). Two selection modes: `word` (click one box) and `range` (click a start box, then an end box; `buildRangeText` joins the text of everything in between by index).
+4. **Translation** (`translateText`): Calls the free MyMemory API (`api.mymemory.translated.net`) directly from the client for every target language other than the source, in parallel. Uses a `translationRequestRef` counter to discard stale results from out-of-order responses.
+5. **Card persistence** (`loadSavedCards` / `persistSavedCards`): Saved cards are stored in `localStorage` under the key `ocr-flashcard-saved-cards-v1`, no backend. Cards are classified as `word` vs `sentence` by word count (`getCardType`) and rendered in separate sections.
+6. **Flashcard UI**: `Flashcard` is a flip card (CSS `rotateY` on `transformStyle: preserve-3d`) showing original text on the front and translation on the back.
+
+All styling is inline JS style objects (the `styles` object at the bottom of `App.jsx`) — there is no CSS module or styled-components setup for component styling; `src/index.css`/`src/App.css` only carry minimal global/reset styles.
+
+## Notes for making changes
+
+- Supported OCR languages (`OCR_LANGUAGES`) and translation languages (`TRANSLATION_LANGUAGES`) are separate lists — adding a new UI translation language does not add OCR support for it, and vice versa.
+- Because box detection falls through several formats, when fixing OCR box issues check which `source` is actually being hit (log/inspect `boxSource`) before changing normalization logic — the bug may be in a fallback path that only triggers for certain images/configs.
+- The translation API call is unauthenticated and rate-limited by MyMemory; there's no retry/backoff logic currently.
