@@ -1,7 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createWorker, OEM, PSM } from 'tesseract.js';
+import * as pdfjsLib from 'pdfjs-dist';
+import pdfWorkerSrc from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerSrc;
 
 const OCR_LANGUAGES = ['eng', 'tur'];
+const PDF_RENDER_SCALE = 2.5;
 
 const TRANSLATION_LANGUAGES = [
   { code: 'tr', label: 'Turkish' },
@@ -226,6 +231,38 @@ function loadImageDimensions(url) {
     img.onerror = () => resolve({ naturalWidth: 0, naturalHeight: 0 });
     img.src = url;
   });
+}
+
+function isPdfFile(file) {
+  return file.type === 'application/pdf' || /\.pdf$/i.test(file.name ?? '');
+}
+
+async function renderPdfPageToImageFile(pdf, pageNumber, baseName) {
+  const page = await pdf.getPage(pageNumber);
+  const viewport = page.getViewport({ scale: PDF_RENDER_SCALE });
+
+  const canvas = document.createElement('canvas');
+  canvas.width = viewport.width;
+  canvas.height = viewport.height;
+  const context = canvas.getContext('2d');
+
+  await page.render({ canvasContext: context, viewport }).promise;
+
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+  if (!blob) return null;
+
+  return new File([blob], `${baseName}-p${pageNumber}.png`, { type: 'image/png' });
+}
+
+async function importPdfPages(file, onPageReady) {
+  const arrayBuffer = await file.arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+  const baseName = file.name.replace(/\.pdf$/i, '');
+
+  for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
+    const imageFile = await renderPdfPageToImageFile(pdf, pageNumber, baseName);
+    if (imageFile) onPageReady(imageFile);
+  }
 }
 
 function hasUsableBbox(item) {
@@ -708,6 +745,7 @@ function App() {
   const [theme, setTheme] = useState(() => loadTheme());
   const [pages, setPages] = useState([]);
   const [activePageId, setActivePageId] = useState(null);
+  const [isImportingFiles, setIsImportingFiles] = useState(false);
   const [selectedText, setSelectedText] = useState(null);
   const [selectionMode, setSelectionMode] = useState('word');
   const [rangeStartIndex, setRangeStartIndex] = useState(null);
@@ -954,17 +992,39 @@ function App() {
     }
   };
 
-  const handleImageUpload = (event) => {
+  const handleImageUpload = async (event) => {
     const files = Array.from(event.target.files ?? []);
     if (files.length === 0) return;
 
-    const newPages = files.map(createPage);
-
-    updatePages((currentPages) => [...currentPages, ...newPages]);
-    setActivePageId((currentId) => currentId ?? newPages[0].id);
-
     event.target.value = '';
-    processQueue();
+
+    const imageFiles = files.filter((file) => !isPdfFile(file));
+    const pdfFiles = files.filter((file) => isPdfFile(file));
+
+    if (imageFiles.length > 0) {
+      const newPages = imageFiles.map(createPage);
+      updatePages((currentPages) => [...currentPages, ...newPages]);
+      setActivePageId((currentId) => currentId ?? newPages[0].id);
+      processQueue();
+    }
+
+    if (pdfFiles.length > 0) {
+      setIsImportingFiles(true);
+      try {
+        for (const pdfFile of pdfFiles) {
+          await importPdfPages(pdfFile, (imagePage) => {
+            const newPage = createPage(imagePage);
+            updatePages((currentPages) => [...currentPages, newPage]);
+            setActivePageId((currentId) => currentId ?? newPage.id);
+            processQueue();
+          });
+        }
+      } catch (error) {
+        console.error(error);
+      } finally {
+        setIsImportingFiles(false);
+      }
+    }
   };
 
   const handleSwitchPage = (pageId) => {
@@ -1263,7 +1323,7 @@ function App() {
               Add Page(s)
               <input
                 type="file"
-                accept="image/*"
+                accept="image/*,application/pdf"
                 multiple
                 onChange={handleImageUpload}
                 style={styles.fileInput}
@@ -1321,9 +1381,11 @@ function App() {
 
         <div style={styles.statusRow}>
           <span>
-            {pages.length === 0
-              ? 'Upload a photo of a book page.'
-              : (activePage?.statusMessage ?? 'Select a page.')}
+            {isImportingFiles
+              ? 'Converting PDF pages...'
+              : pages.length === 0
+                ? 'Upload a photo of a book page.'
+                : (activePage?.statusMessage ?? 'Select a page.')}
           </span>
           {activePage?.status === 'processing' && <strong>{activePage.progress}%</strong>}
         </div>
