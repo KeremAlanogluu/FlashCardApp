@@ -1,10 +1,44 @@
 <!doctype html>
-<html lang="en">
+<html lang="tr">
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>kelime-karti</title>
+    <title>Kelime Kartı</title>
+    <script>
+      // Startup guard: if the app crashes before React renders (e.g. an unsupported
+      // WebView), show the error instead of a blank/black screen.
+      (function () {
+        var shown = false;
+        function show(message) {
+          if (shown) return;
+          var root = document.getElementById('root');
+          if (root && root.childElementCount > 0) return;
+          shown = true;
+          var box = document.createElement('div');
+          box.style.cssText =
+            'position:fixed;inset:0;padding:24px;background:#fff;color:#111;font:16px/1.5 system-ui,sans-serif;overflow:auto;z-index:99999';
+          box.innerHTML =
+            '<h2 style="margin:0 0 12px">Uygulama açılamadı</h2>' +
+            '<p>Lütfen bu ekranın görüntüsünü gönderin. Android System WebView ve Chrome\'u Play Store\'dan güncellemek sorunu çözebilir.</p>' +
+            '<pre style="white-space:pre-wrap;background:#f3f3f3;padding:12px;border-radius:8px"></pre>';
+          box.querySelector('pre').textContent = message + '\n\n' + navigator.userAgent;
+          document.body.appendChild(box);
+        }
+        window.addEventListener('error', function (e) {
+          show(String((e.error && e.error.stack) || e.message || e));
+        });
+        window.addEventListener('unhandledrejection', function (e) {
+          show(String((e.reason && e.reason.stack) || e.reason));
+        });
+        window.addEventListener('load', function () {
+          setTimeout(function () {
+            var root = document.getElementById('root');
+            if (root && root.childElementCount === 0) show('Uygulama yüklenmedi (boş ekran).');
+          }, 4000);
+        });
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

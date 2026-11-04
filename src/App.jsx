@@ -1,9 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createWorker, OEM, PSM } from 'tesseract.js';
-import * as pdfjsLib from 'pdfjs-dist';
-import pdfWorkerSrc from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import pdfWorkerSrc from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerSrc;
+// pdf.js is loaded lazily (and from its legacy build, which polyfills newer JS APIs)
+// so an older Android WebView can't crash the whole app at startup.
+let pdfjsLibPromise;
+function loadPdfjs() {
+  pdfjsLibPromise ??= import('pdfjs-dist/legacy/build/pdf.mjs').then((pdfjsLib) => {
+    pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerSrc;
+    return pdfjsLib;
+  });
+  return pdfjsLibPromise;
+}
 
 const OCR_LANGUAGES = ['eng', 'tur'];
 
@@ -17,6 +25,9 @@ const TESSERACT_PATHS = {
   langPath: tesseractAssetUrl('lang'),
   workerBlobURL: false,
   cacheMethod: 'none',
+  // Android's asset packager decompresses *.gz files and drops the extension,
+  // so inside the APK the language data is plain .traineddata.
+  gzip: !window.Capacitor?.isNativePlatform?.(),
 };
 const PDF_RENDER_SCALE = 2.5;
 
@@ -268,6 +279,7 @@ async function renderPdfPageToImageFile(pdf, pageNumber, baseName) {
 
 async function importPdfPages(file, onPageReady) {
   const arrayBuffer = await file.arrayBuffer();
+  const pdfjsLib = await loadPdfjs();
   const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
   const baseName = file.name.replace(/\.pdf$/i, '');
 

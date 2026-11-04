@@ -1,0 +1,51 @@
+name: Android smoke test
+
+# Installs the APK on an emulator, launches it, and saves a screenshot plus WebView logs.
+on:
+  workflow_run:
+    workflows: [Android APK]
+    types: [completed]
+  workflow_dispatch:
+
+jobs:
+  smoke-test:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: [29, 34]
+    steps:
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Download latest APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download --repo ${{ github.repository }} --pattern kelime-karti.apk
+
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api-level }}
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          script: |
+            adb install -r kelime-karti.apk
+            adb logcat -c
+            adb shell monkey -p com.keremalanoglu.kelimekarti -c android.intent.category.LAUNCHER 1
+            sleep 25
+            adb exec-out screencap -p > screenshot-api${{ matrix.api-level }}.png
+            adb shell dumpsys webviewupdate | grep -i "current webview package" > logcat-api${{ matrix.api-level }}.txt || true
+            adb logcat -d -s chromium:V Capacitor:V Capacitor/Console:V AndroidRuntime:E >> logcat-api${{ matrix.api-level }}.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-test-api${{ matrix.api-level }}
+          path: |
+            screenshot-*.png
+            logcat-*.txt
