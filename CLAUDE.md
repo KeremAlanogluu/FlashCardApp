@@ -30,6 +30,13 @@ Key pieces inside `App.jsx`, in the order data flows through them:
 
 All styling is inline JS style objects (the `styles` object at the bottom of `App.jsx`) — there is no CSS module or styled-components setup for component styling; `src/index.css`/`src/App.css` only carry minimal global/reset styles.
 
+## Self-hosted OCR assets & Android app
+
+- Tesseract's worker, WASM core and `eng`/`tur` language data are self-hosted under `public/tesseract/` (copied from `node_modules` by `scripts/copy-ocr-assets.mjs` on `predev`/`prebuild`, gitignored) and wired in via `TESSERACT_PATHS` in `App.jsx`. Don't fall back to the jsDelivr CDN defaults — it is unreachable for some users, and the Android app must work offline.
+- `vite.config.js` uses `base: './'` so the same build works on GitHub Pages (`/FlashCardApp/`) and inside the Android app.
+- The Android app is a Capacitor wrapper around `dist/` (`capacitor.config.json`, `android/`). `npm run android:sync` rebuilds and copies the web app into the Android project.
+- `.github/workflows/android-apk.yml` builds a debug-signed APK using the committed `android/app/kelimekarti-debug.keystore` (fixed key so new APKs install over old ones without wiping saved cards) and publishes it as the latest GitHub release. `.github/workflows/deploy-pages.yml` deploys the website to GitHub Pages.
+
 ## Notes for making changes
 
 - Supported OCR languages (`OCR_LANGUAGES`) and translation languages (`TRANSLATION_LANGUAGES`) are separate lists — adding a new UI translation language does not add OCR support for it, and vice versa.

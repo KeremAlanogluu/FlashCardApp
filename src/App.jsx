@@ -6,6 +6,18 @@ import pdfWorkerSrc from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerSrc;
 
 const OCR_LANGUAGES = ['eng', 'tur'];
+
+// Tesseract assets are self-hosted (copied by scripts/copy-ocr-assets.mjs) instead of
+// loaded from cdn.jsdelivr.net, so OCR works where that CDN is blocked and offline in the APK.
+const tesseractAssetUrl = (path) =>
+  new URL(`${import.meta.env.BASE_URL}tesseract/${path}`, window.location.href).href;
+const TESSERACT_PATHS = {
+  workerPath: tesseractAssetUrl('worker.min.js'),
+  corePath: tesseractAssetUrl('core'),
+  langPath: tesseractAssetUrl('lang'),
+  workerBlobURL: false,
+  cacheMethod: 'none',
+};
 const PDF_RENDER_SCALE = 2.5;
 
 const TRANSLATION_LANGUAGES = [
@@ -914,6 +926,7 @@ function App() {
     let worker;
     try {
       worker = await createWorker(OCR_LANGUAGES, OEM.LSTM_ONLY, {
+        ...TESSERACT_PATHS,
         logger: (message) => {
           updatePages((currentPages) =>
             currentPages.map((page) => {
@@ -1803,6 +1816,7 @@ function createStyles(c) {
       margin: 0,
       padding: 24,
       boxSizing: 'border-box',
+      overflowX: 'hidden',
       background: c.pageBg,
       color: c.text,
       fontFamily:
@@ -1815,6 +1829,7 @@ function createStyles(c) {
     },
     header: {
       display: 'flex',
+      flexWrap: 'wrap',
       alignItems: 'center',
       justifyContent: 'space-between',
       gap: 16,
@@ -1822,6 +1837,7 @@ function createStyles(c) {
     },
     headerActions: {
       display: 'flex',
+      flexWrap: 'wrap',
       alignItems: 'center',
       gap: 10,
     },
@@ -2234,6 +2250,7 @@ function createStyles(c) {
     },
     savedHeader: {
       display: 'flex',
+      flexWrap: 'wrap',
       alignItems: 'center',
       justifyContent: 'space-between',
       gap: 12,
@@ -2262,6 +2279,8 @@ function createStyles(c) {
       flexWrap: 'wrap',
       justifyContent: 'flex-end',
       gap: 8,
+      minWidth: 0,
+      maxWidth: '100%',
     },
     emptyCards: {
       display: 'grid',
@@ -2426,6 +2445,7 @@ function createStyles(c) {
     },
     studyDirectionSelect: {
       minHeight: 34,
+      maxWidth: '100%',
       padding: '0 8px',
       border: `1px solid ${c.borderStrong}`,
       borderRadius: 999,
