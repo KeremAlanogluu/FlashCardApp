@@ -7,7 +7,7 @@ export default defineConfig({
   base: './',
   // Transpile modern syntax so the app also starts on older Android WebViews / browsers.
   build: {
-    target: ['es2020', 'chrome87', 'safari14'],
+    target: ['es2019', 'chrome70', 'safari13'],
   },
   plugins: [react()],
 })
