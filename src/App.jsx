@@ -13,7 +13,7 @@ function loadPdfjs() {
   return pdfjsLibPromise;
 }
 
-const OCR_LANGUAGES = ['eng', 'tur'];
+const OCR_LANGUAGES = ['eng', 'fra', 'tur'];
 
 // Tesseract assets are self-hosted (copied by scripts/copy-ocr-assets.mjs) instead of
 // loaded from cdn.jsdelivr.net, so OCR works where that CDN is blocked and offline in the APK.
@@ -57,6 +57,7 @@ const palettes = {
     accentTintStrong: '#eef3fb',
     accentSoft: 'rgba(23, 93, 220, 0.1)',
     rangeSelectedBg: 'rgba(23, 93, 220, 0.24)',
+    boxOutline: 'rgba(23, 93, 220, 0.28)',
     success: '#17643a',
     successText: '#ffffff',
     successBorder: '#b8d6c2',
@@ -93,6 +94,7 @@ const palettes = {
     accentTintStrong: 'rgba(91, 147, 255, 0.12)',
     accentSoft: 'rgba(91, 147, 255, 0.18)',
     rangeSelectedBg: 'rgba(91, 147, 255, 0.3)',
+    boxOutline: 'rgba(91, 147, 255, 0.35)',
     success: '#4ade80',
     successText: '#08130d',
     successBorder: '#2f5a43',
@@ -247,15 +249,6 @@ function createPage(file) {
   };
 }
 
-function loadImageDimensions(url) {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => resolve({ naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight });
-    img.onerror = () => resolve({ naturalWidth: 0, naturalHeight: 0 });
-    img.src = url;
-  });
-}
-
 function isPdfFile(file) {
   return file.type === 'application/pdf' || /\.pdf$/i.test(file.name ?? '');
 }
@@ -321,7 +314,7 @@ function buildRangeText(items, startIndex, endIndex) {
   return cleanText(
     items
       .slice(minIndex, maxIndex + 1)
-      .map((item) => item.text)
+      .map((item) => item.rawText ?? item.text)
       .join(' '),
   );
 }
@@ -614,6 +607,200 @@ function buildApproximateLineBoxes(text, naturalWidth, naturalHeight) {
   });
 }
 
+// --- OCR image preparation & box post-processing -------------------------------------------
+
+// Tesseract reads small text badly: a phone photo of a vocabulary table often has letters only
+// ~10px tall. Upscaling small images (and capping huge ones for speed) gives far more and far
+// better word boxes. Drawing through an <img> also applies EXIF rotation, so OCR coordinates
+// always match the image the user sees.
+const OCR_MIN_LONG_SIDE = 2400;
+const OCR_MAX_LONG_SIDE = 3200;
+const OCR_MAX_UPSCALE = 3;
+
+function loadImageElement(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Could not load the image.'));
+    img.src = url;
+  });
+}
+
+async function prepareImageForOcr(imageUrl) {
+  const img = await loadImageElement(imageUrl);
+  const naturalWidth = img.naturalWidth || 0;
+  const naturalHeight = img.naturalHeight || 0;
+  const longSide = Math.max(naturalWidth, naturalHeight);
+
+  let scale = 1;
+  if (longSide > 0 && longSide < OCR_MIN_LONG_SIDE) {
+    scale = Math.min(OCR_MAX_UPSCALE, OCR_MIN_LONG_SIDE / longSide);
+  } else if (longSide > OCR_MAX_LONG_SIDE) {
+    scale = OCR_MAX_LONG_SIDE / longSide;
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(naturalWidth * scale));
+  canvas.height = Math.max(1, Math.round(naturalHeight * scale));
+  const context = canvas.getContext('2d');
+  context.fillStyle = '#fff';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = 'high';
+  context.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+  return { canvas, scale, naturalWidth, naturalHeight };
+}
+
+function scaleOcrBoxes(boxes, scale) {
+  if (scale === 1) return boxes;
+  return boxes.map((box) => ({
+    ...box,
+    bbox: {
+      x0: box.bbox.x0 / scale,
+      y0: box.bbox.y0 / scale,
+      x1: box.bbox.x1 / scale,
+      y1: box.bbox.y1 / scale,
+    },
+  }));
+}
+
+const EDGE_PUNCTUATION = /^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu;
+const HAS_LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
+
+function median(values) {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+const boxHeight = (box) => box.bbox.y1 - box.bbox.y0;
+const boxWidth = (box) => box.bbox.x1 - box.bbox.x0;
+
+// Removes what Tesseract invents from table borders and photo noise: boxes with no letters,
+// and huge "words" spanning several rows/cells, which used to swallow taps meant for the
+// real word underneath. Also trims punctuation like "binette," -> "binette".
+function cleanWordBoxes(boxes, imageWidth) {
+  const withText = boxes
+    // Single-word taps get a clean word; range selections keep punctuation via rawText.
+    .map((box) => ({ ...box, rawText: box.text, text: box.text.replace(EDGE_PUNCTUATION, '') }))
+    .filter((box) => box.text && HAS_LETTER_OR_DIGIT.test(box.text));
+
+  const typicalHeight = median(withText.map(boxHeight));
+  if (!typicalHeight) return withText;
+
+  return withText.filter((box) => {
+    const height = boxHeight(box);
+    if (height > typicalHeight * 2.2) return false;
+    if (height < typicalHeight * 0.3) return false;
+    if (imageWidth > 0 && boxWidth(box) > imageWidth * 0.6) return false;
+    // Very short, near-zero-confidence fragments are almost always border/noise artifacts.
+    if (box.text.length <= 2 && box.confidence !== null && box.confidence < 10) return false;
+    return true;
+  });
+}
+
+// Puts word boxes into reading order in a way that survives tables and tilted photos:
+// 1. join words that sit side by side with a normal word gap into line segments (a wider gap,
+//    like the one between two table columns, starts a new segment);
+// 2. link each segment to the segment directly below it that overlaps it horizontally, which
+//    chains the lines of one column/cell together;
+// 3. read chain by chain (left to right), line by line.
+// Range selection ("from this word to that word") relies on this order, so a sentence inside
+// one table column stays in that column.
+function sortBoxesInReadingOrder(boxes) {
+  if (boxes.length < 2) return boxes;
+
+  const typicalHeight = median(boxes.map(boxHeight)) || 1;
+  const centerY = (box) => (box.bbox.y0 + box.bbox.y1) / 2;
+
+  // 1. Line segments.
+  const segments = [];
+  [...boxes]
+    .sort((a, b) => a.bbox.x0 - b.bbox.x0)
+    .forEach((box) => {
+      let bestSegment = null;
+      let bestGap = Infinity;
+      segments.forEach((segment) => {
+        const last = segment.boxes[segment.boxes.length - 1];
+        const gap = box.bbox.x0 - last.bbox.x1;
+        const sameLine = Math.abs(centerY(box) - centerY(last)) <= typicalHeight * 0.5;
+        if (sameLine && gap >= -typicalHeight * 0.5 && gap <= typicalHeight && gap < bestGap) {
+          bestGap = gap;
+          bestSegment = segment;
+        }
+      });
+      if (bestSegment) bestSegment.boxes.push(box);
+      else segments.push({ boxes: [box] });
+    });
+
+  segments.forEach((segment) => {
+    segment.x0 = Math.min(...segment.boxes.map((box) => box.bbox.x0));
+    segment.x1 = Math.max(...segment.boxes.map((box) => box.bbox.x1));
+    segment.cy = segment.boxes.reduce((sum, box) => sum + centerY(box), 0) / segment.boxes.length;
+    segment.next = null;
+    segment.prev = null;
+  });
+
+  // 2. Link each segment to the closest overlapping segment below it.
+  const byTop = [...segments].sort((a, b) => a.cy - b.cy || a.x0 - b.x0);
+  byTop.forEach((segment) => {
+    let best = null;
+    let bestDistance = Infinity;
+    byTop.forEach((candidate) => {
+      if (candidate === segment || candidate.prev) return;
+      const distance = candidate.cy - segment.cy;
+      if (distance <= typicalHeight * 0.5 || distance > typicalHeight * 3) return;
+      const overlap = Math.min(segment.x1, candidate.x1) - Math.max(segment.x0, candidate.x0);
+      if (overlap <= 0) return;
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = candidate;
+      }
+    });
+    if (best) {
+      segment.next = best;
+      best.prev = segment;
+    }
+  });
+
+  // 3. Read chains from their top segment, leftmost chains first.
+  const ordered = [];
+  byTop
+    .filter((segment) => !segment.prev)
+    .sort((a, b) => a.x0 - b.x0 || a.cy - b.cy)
+    .forEach((head) => {
+      for (let segment = head; segment; segment = segment.next) ordered.push(...segment.boxes);
+    });
+
+  return ordered;
+}
+
+// Finger taps are imprecise and words in a photographed table are tiny, so instead of requiring
+// a hit on the exact box, pick the box under the finger (smallest if several), or else the
+// closest box within a tolerance.
+function findBoxAtPoint(boxes, x, y, tolerance) {
+  let best = null;
+  let bestScore = Infinity;
+
+  boxes.forEach((box, index) => {
+    const { x0, y0, x1, y1 } = box.bbox;
+    const dx = x < x0 ? x0 - x : x > x1 ? x - x1 : 0;
+    const dy = y < y0 ? y0 - y : y > y1 ? y - y1 : 0;
+    // Vertical misses count double: being on the wrong line is worse than slightly beside a word.
+    const distance = Math.hypot(dx, dy * 2);
+    if (distance > tolerance) return;
+
+    const score = distance === 0 ? -1 / ((x1 - x0) * (y1 - y0) || 1) : distance;
+    if (score < bestScore) {
+      bestScore = score;
+      best = index;
+    }
+  });
+
+  return best;
+}
+
 function TrashIcon() {
   return (
     <svg
@@ -760,8 +947,14 @@ function Flashcard({ card, onDelete, styles }) {
   );
 }
 
+const ZOOM_LEVELS = [1, 1.5, 2, 3, 4];
+const TAP_TOLERANCE_PX = 22;
+const MIN_TAPPABLE_WORD_PX = 18;
+
 function App() {
   const imageRef = useRef(null);
+  const overlayRef = useRef(null);
+  const [zoomIndex, setZoomIndex] = useState(0);
   const translationRequestRef = useRef(0);
   const pagesRef = useRef([]);
   const isProcessingRef = useRef(false);
@@ -957,19 +1150,33 @@ function App() {
       });
 
       await worker.setParameters({
-        tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
+        // Sparse text finds words anywhere (table cells, columns) instead of forcing the page
+        // into one text block, which produced giant boxes spanning several table rows.
+        tessedit_pageseg_mode: PSM.SPARSE_TEXT,
         preserve_interword_spaces: '1',
         user_defined_dpi: '300',
       });
 
+      const prepared = await prepareImageForOcr(nextPage.imageUrl);
       const { data } = await worker.recognize(
-        nextPage.file,
+        prepared.canvas,
         {},
         { text: true, blocks: true, hocr: true, tsv: true },
       );
-      const dimensions = await loadImageDimensions(nextPage.imageUrl);
+      const dimensions = {
+        naturalWidth: prepared.naturalWidth,
+        naturalHeight: prepared.naturalHeight,
+      };
 
-      const normalized = normalizeOcrBoxes(data);
+      const rawNormalized = normalizeOcrBoxes(data);
+      const scaledBoxes = scaleOcrBoxes(rawNormalized.boxes, prepared.scale);
+      const isWordLevel = rawNormalized.source.endsWith('word');
+      const normalized = {
+        source: rawNormalized.source,
+        boxes: isWordLevel
+          ? sortBoxesInReadingOrder(cleanWordBoxes(scaledBoxes, dimensions.naturalWidth))
+          : scaledBoxes,
+      };
       const fallbackBoxes = buildApproximateLineBoxes(
         data?.text,
         dimensions.naturalWidth,
@@ -1187,6 +1394,45 @@ function App() {
 
     setSelectedText(cleanedText);
     translateText(cleanedText, sourceLanguage, targetLanguage);
+  };
+
+  // When a page finishes OCR (or another page is opened), zoom in just enough that a typical
+  // word is comfortably tappable; tiny table text on a phone is otherwise ~10px tall.
+  const activePageIdForZoom = activePage?.id;
+  const activePageStatus = activePage?.status;
+  useEffect(() => {
+    const page = pagesRef.current.find((item) => item.id === activePageIdForZoom);
+    const overlay = overlayRef.current;
+    if (!page || page.status !== 'done' || !page.boxes.length || !overlay) return;
+
+    const naturalWidth = page.metrics.naturalWidth;
+    const containerWidth = overlay.parentElement?.parentElement?.clientWidth ?? 0;
+    if (!naturalWidth || !containerWidth) return;
+
+    const baseScale = Math.min(containerWidth, naturalWidth) / naturalWidth;
+    const wordHeight = median(page.boxes.map(boxHeight)) * baseScale;
+    const levelIndex = ZOOM_LEVELS.findIndex((level) => wordHeight * level >= MIN_TAPPABLE_WORD_PX);
+    setZoomIndex(levelIndex === -1 ? ZOOM_LEVELS.length - 1 : levelIndex);
+  }, [activePageIdForZoom, activePageStatus]);
+
+  const changeZoom = (step) => {
+    setZoomIndex((current) => Math.min(ZOOM_LEVELS.length - 1, Math.max(0, current + step)));
+  };
+
+  const handleOverlayTap = (event) => {
+    const overlay = overlayRef.current;
+    if (!overlay || !activePage || !canDrawBoxes) return;
+
+    const rect = overlay.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+
+    const { naturalWidth, naturalHeight } = activePage.metrics;
+    const pixelsPerScreenPx = naturalWidth / rect.width;
+    const x = (event.clientX - rect.left) * pixelsPerScreenPx;
+    const y = ((event.clientY - rect.top) / rect.height) * naturalHeight;
+
+    const index = findBoxAtPoint(activePage.boxes, x, y, TAP_TOLERANCE_PX * pixelsPerScreenPx);
+    if (index !== null) handleBoxClick(activePage.boxes[index], index);
   };
 
   const handleBoxClick = (box, index) => {
@@ -1426,12 +1672,48 @@ function App() {
             {!activePage && <div style={styles.placeholder}>No image selected yet.</div>}
 
             {activePage && (
+              <div style={styles.zoomBar}>
+                <span style={styles.zoomHint}>
+                  {activePage.boxes.length > 0
+                    ? 'Kelimeye dokun · küçük yazı için yakınlaştır'
+                    : ''}
+                </span>
+                <div style={styles.zoomControls}>
+                  <button
+                    type="button"
+                    onClick={() => changeZoom(-1)}
+                    disabled={zoomIndex === 0}
+                    style={styles.zoomButton}
+                    aria-label="Uzaklaştır"
+                  >
+                    −
+                  </button>
+                  <span style={styles.zoomValue}>{Math.round(ZOOM_LEVELS[zoomIndex] * 100)}%</span>
+                  <button
+                    type="button"
+                    onClick={() => changeZoom(1)}
+                    disabled={zoomIndex === ZOOM_LEVELS.length - 1}
+                    style={styles.zoomButton}
+                    aria-label="Yakınlaştır"
+                  >
+                    +
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {activePage && (
+              <div style={styles.imageScroller}>
               <div
                 style={{
                   ...styles.imageWrap,
-                  width: activePage.metrics.naturalWidth
-                    ? `min(100%, ${activePage.metrics.naturalWidth}px)`
-                    : '100%',
+                  ...(ZOOM_LEVELS[zoomIndex] === 1
+                    ? {
+                        width: activePage.metrics.naturalWidth
+                          ? `min(100%, ${activePage.metrics.naturalWidth}px)`
+                          : '100%',
+                      }
+                    : { width: `${ZOOM_LEVELS[zoomIndex] * 100}%`, maxWidth: 'none' }),
                 }}
               >
                 <img
@@ -1456,15 +1738,23 @@ function App() {
                   style={styles.image}
                 />
 
-                <div style={styles.overlay} aria-label="Clickable OCR boxes">
+                <div
+                  ref={overlayRef}
+                  style={styles.overlay}
+                  aria-label="Clickable OCR boxes"
+                  onClick={handleOverlayTap}
+                >
                   {overlayBoxes.map((box) => (
                     <button
                       key={box.id}
                       type="button"
-                      className="ocr-box"
                       title={box.text}
                       aria-label={`Select text: ${box.text}`}
-                      onClick={() => handleBoxClick(box, box.index)}
+                      onClick={(event) => {
+                        // Keyboard activation; pointer taps go through handleOverlayTap.
+                        event.stopPropagation();
+                        handleBoxClick(box, box.index);
+                      }}
                       style={{
                         ...styles.box,
                         ...(box.isHighlighted ? styles.highlightedBox : {}),
@@ -1473,6 +1763,7 @@ function App() {
                     />
                   ))}
                 </div>
+              </div>
               </div>
             )}
           </div>
@@ -1988,23 +2279,62 @@ function createStyles(c) {
       height: 'auto',
       userSelect: 'none',
     },
+    zoomBar: {
+      display: 'flex',
+      flexWrap: 'wrap',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 8,
+      marginBottom: 10,
+    },
+    zoomHint: {
+      fontSize: 13,
+      color: c.textMuted,
+    },
+    zoomControls: {
+      display: 'flex',
+      alignItems: 'center',
+      gap: 6,
+    },
+    zoomButton: {
+      width: 36,
+      height: 36,
+      border: `1px solid ${c.borderStrong}`,
+      borderRadius: 999,
+      background: c.surface,
+      color: c.text,
+      fontSize: 20,
+      lineHeight: 1,
+      cursor: 'pointer',
+      touchAction: 'manipulation',
+    },
+    zoomValue: {
+      minWidth: 48,
+      textAlign: 'center',
+      fontSize: 14,
+      fontVariantNumeric: 'tabular-nums',
+    },
+    imageScroller: {
+      overflow: 'auto',
+      maxHeight: '75vh',
+      WebkitOverflowScrolling: 'touch',
+    },
     overlay: {
       position: 'absolute',
       inset: 0,
-      pointerEvents: 'none',
+      cursor: 'pointer',
+      touchAction: 'manipulation',
     },
     box: {
       position: 'absolute',
       minWidth: 4,
       minHeight: 4,
       padding: 0,
-      border: '2px solid transparent',
+      border: `1px solid ${c.boxOutline}`,
       borderRadius: 2,
       background: 'transparent',
-      cursor: 'pointer',
-      pointerEvents: 'auto',
+      pointerEvents: 'none',
       boxSizing: 'border-box',
-      touchAction: 'manipulation',
     },
     highlightedBox: {
       border: `2px solid ${c.accent}`,
