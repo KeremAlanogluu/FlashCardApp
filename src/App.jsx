@@ -38,7 +38,8 @@ const TRANSLATION_LANGUAGES = [
 ];
 
 const SAVED_CARDS_STORAGE_KEY = 'ocr-flashcard-saved-cards-v1';
-const TRANSLATION_CACHE_STORAGE_KEY = 'ocr-flashcard-translation-cache-v2';
+// v3: switched to Google translations; v2 entries hold the worse MyMemory results.
+const TRANSLATION_CACHE_STORAGE_KEY = 'ocr-flashcard-translation-cache-v3';
 const THEME_STORAGE_KEY = 'ocr-flashcard-theme-v1';
 
 const palettes = {
@@ -302,8 +303,11 @@ function getLanguageLabel(code) {
   return TRANSLATION_LANGUAGES.find((language) => language.code === code)?.label ?? code;
 }
 
+// A leading article doesn't make a vocabulary entry a phrase: "la binette" is one word.
+const LEADING_ARTICLE = /^(le|la|les|un|une|des|du|the|a|an|to)\s+|^l['’]/i;
+
 function getCardType(text) {
-  const wordCount = cleanText(text).split(/\s+/).filter(Boolean).length;
+  const wordCount = cleanText(text).replace(LEADING_ARTICLE, '').split(/\s+/).filter(Boolean).length;
   return wordCount <= 1 ? 'word' : 'sentence';
 }
 
@@ -422,6 +426,122 @@ function pickBestTranslation(result) {
     .map((candidate) => candidate.text);
 
   return { text: best.text, confidence: best.match, alternates };
+}
+
+const NO_TRANSLATION = 'No translation result found.';
+
+// Google's free web endpoint gives far better translations than MyMemory for vocabulary
+// ("le calcul mental" -> "zihinsel aritmetik" instead of "zihinsel hesaplama", "la binette" ->
+// "çapa" instead of leaving it untranslated). It is unofficial and keyless, so MyMemory stays
+// as the fallback and as a source of alternative suggestions.
+async function fetchGoogle(text, source, target) {
+  const endpoint =
+    'https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&dt=bd' +
+    `&sl=${encodeURIComponent(source)}&tl=${encodeURIComponent(target)}&q=${encodeURIComponent(text)}`;
+  const response = await fetch(endpoint);
+  if (!response.ok) throw new Error(`Google translate responded ${response.status}`);
+
+  const data = await response.json();
+  const translated = cleanText(
+    (Array.isArray(data?.[0]) ? data[0] : []).map((part) => part?.[0] ?? '').join(''),
+  );
+  // Dictionary entries (only for some language pairs): [[partOfSpeech, [terms...]], ...]
+  const dictionary = (Array.isArray(data?.[1]) ? data[1] : [])
+    .map((entry) => ({ pos: entry?.[0], terms: Array.isArray(entry?.[1]) ? entry[1].map(cleanText) : [] }))
+    .filter((entry) => entry.pos && entry.terms.length);
+  return { text: translated, dictionary };
+}
+
+async function fetchGoogleTranslation(text, source, target) {
+  return (await fetchGoogle(text, source, target)).text;
+}
+
+// Single words without context are where machine translation fails most ("arroser" -> "su",
+// "désherber" -> "esrar"). Google has no French->Turkish dictionary, but it does have
+// French->English and English->Turkish ones that know the part of speech, so look the word up
+// through English and keep the meaning with the same part of speech
+// (arroser: verb "water" -> verb "sulamak").
+async function fetchDictionaryTranslation(word, source, target) {
+  if (source === 'en' || target === 'en') {
+    const direct = await fetchGoogle(word, source, target);
+    return direct.dictionary[0]?.terms[0] ? { text: direct.dictionary[0].terms[0], others: [] } : null;
+  }
+
+  const toEnglish = await fetchGoogle(word, source, 'en');
+  const sourceEntry = toEnglish.dictionary[0];
+  if (!sourceEntry) return null;
+
+  const fromEnglish = await fetchGoogle(sourceEntry.terms[0], 'en', target);
+  const sameKind = fromEnglish.dictionary.find((entry) => entry.pos === sourceEntry.pos);
+  if (!sameKind?.terms[0]) return null;
+  return { text: sameKind.terms[0], others: sameKind.terms.slice(1, 3) };
+}
+
+async function fetchMyMemoryTranslation(text, source, target) {
+  const endpoint = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(
+    text,
+  )}&langpair=${encodeURIComponent(`${source}|${target}`)}`;
+  const response = await fetch(endpoint);
+  if (!response.ok) throw new Error(`MyMemory responded ${response.status}`);
+
+  const result = await response.json();
+  if (result?.responseStatus && result.responseStatus >= 400) {
+    throw new Error(result?.responseDetails || 'MyMemory error');
+  }
+  return pickBestTranslation(result);
+}
+
+async function fetchTranslation(text, source, target, { withAlternates = false } = {}) {
+  let entry = null;
+
+  try {
+    let translated = await fetchGoogleTranslation(text, source, target);
+    // Unchanged output usually means the text isn't in the selected source language
+    // (e.g. French text while "Turkish" is selected): let Google detect the language.
+    if (translated && translated.toLowerCase() === text.toLowerCase()) {
+      const detected = await fetchGoogleTranslation(text, 'auto', target);
+      if (detected) translated = detected;
+    }
+    if (translated) entry = { text: translated, confidence: null, alternates: [] };
+  } catch (error) {
+    console.warn(error);
+  }
+
+  if (entry && !/\s/.test(text)) {
+    try {
+      const fromDictionary = await fetchDictionaryTranslation(text, source, target);
+      if (fromDictionary && fromDictionary.text.toLowerCase() !== entry.text.toLowerCase()) {
+        entry = { ...entry, text: fromDictionary.text, alternates: [entry.text, ...fromDictionary.others] };
+      } else if (fromDictionary) {
+        entry = { ...entry, alternates: fromDictionary.others };
+      }
+    } catch (error) {
+      console.warn(error);
+    }
+  }
+
+  const uniqueAlternates = (list) =>
+    list
+      .filter((alt) => alt && alt !== NO_TRANSLATION)
+      .filter((alt) => alt.toLowerCase() !== entry.text.toLowerCase())
+      .filter((alt, index, all) => all.findIndex((x) => x.toLowerCase() === alt.toLowerCase()) === index)
+      .slice(0, 3);
+
+  if (!entry || withAlternates) {
+    try {
+      const fallback = await fetchMyMemoryTranslation(text, source, target);
+      if (!entry) {
+        entry = fallback;
+      } else {
+        entry.alternates = [...entry.alternates, fallback.text, ...fallback.alternates];
+      }
+    } catch (error) {
+      console.warn(error);
+    }
+  }
+
+  if (entry) entry.alternates = uniqueAlternates(entry.alternates ?? []);
+  return entry ?? { text: NO_TRANSLATION, confidence: null, alternates: [] };
 }
 
 function normalizeOcrItem(item, index, source) {
@@ -764,13 +884,18 @@ function sortBoxesInReadingOrder(boxes) {
     }
   });
 
-  // 3. Read chains from their top segment, leftmost chains first.
+  // 3. Read chains from their top segment, leftmost chains first. Each box remembers its
+  // segment (lineId) so multi-select can merge adjacent words of one line into a phrase.
   const ordered = [];
+  let lineId = 0;
   byTop
     .filter((segment) => !segment.prev)
     .sort((a, b) => a.x0 - b.x0 || a.cy - b.cy)
     .forEach((head) => {
-      for (let segment = head; segment; segment = segment.next) ordered.push(...segment.boxes);
+      for (let segment = head; segment; segment = segment.next) {
+        lineId += 1;
+        ordered.push(...segment.boxes.map((box) => ({ ...box, lineId })));
+      }
     });
 
   return ordered;
@@ -799,6 +924,46 @@ function findBoxAtPoint(boxes, x, y, tolerance) {
   });
 
   return best;
+}
+
+// Multi-select: words tapped one after another on the same line ("le" + "calcul" + "mental")
+// become one phrase; anything else becomes separate items. `splits` holds indices where the
+// user chose to break a phrase apart.
+function buildMultiItems(pages, selections, splits) {
+  const items = [];
+
+  pages.forEach((page) => {
+    const selected = selections[page.id];
+    if (!selected?.length) return;
+
+    const splitAt = new Set(splits[page.id] ?? []);
+    const groups = [];
+    [...selected]
+      .sort((a, b) => a - b)
+      .forEach((index) => {
+        const group = groups[groups.length - 1];
+        const last = group?.[group.length - 1];
+        const sameLine =
+          group &&
+          index === last + 1 &&
+          page.boxes[index]?.lineId !== undefined &&
+          page.boxes[index].lineId === page.boxes[last]?.lineId;
+        if (sameLine && !splitAt.has(index)) group.push(index);
+        else groups.push([index]);
+      });
+
+    groups.forEach((group) => {
+      const boxes = group.map((index) => page.boxes[index]).filter(Boolean);
+      if (!boxes.length) return;
+      const text =
+        boxes.length === 1
+          ? boxes[0].text
+          : cleanText(boxes.map((box) => box.rawText ?? box.text).join(' ')).replace(EDGE_PUNCTUATION, '');
+      if (text) items.push({ key: `${page.id}:${group[0]}`, pageId: page.id, indices: group, text });
+    });
+  });
+
+  return items;
 }
 
 function TrashIcon() {
@@ -975,9 +1140,18 @@ function App() {
   const [targetLanguage, setTargetLanguage] = useState('en');
   const [savedCards, setSavedCards] = useState(() => loadSavedCards());
   const [translationCache, setTranslationCache] = useState(() => loadTranslationCache());
+  const [multiSelections, setMultiSelections] = useState({}); // pageId -> box indices
+  const [multiSplits, setMultiSplits] = useState({}); // pageId -> indices that start a new item
+  const [bulkRows, setBulkRows] = useState(null); // review list after "translate all"
+  const [bulkMessage, setBulkMessage] = useState('');
+  const bulkRequestRef = useRef(0);
   const [isStudyOpen, setIsStudyOpen] = useState(false);
   const [studyDirection, setStudyDirection] = useState('original-to-translated');
   const [studyQueue, setStudyQueue] = useState([]);
+  // 'due' = spaced-repetition review (updates schedules); 'practice' = free practice of any
+  // cards, any time, without touching their schedules.
+  const [studyMode, setStudyMode] = useState('due');
+  const [lastStudyCardIds, setLastStudyCardIds] = useState([]);
   const [studyIndex, setStudyIndex] = useState(0);
   const [selectedStudyOption, setSelectedStudyOption] = useState(null);
 
@@ -1003,7 +1177,27 @@ function App() {
     [savedCards],
   );
   const dueCards = useMemo(() => savedCards.filter((card) => isCardDue(card)), [savedCards]);
+  const [practiceScope, setPracticeScope] = useState('all');
+  const practiceCards = useMemo(() => {
+    if (practiceScope === 'word') return wordCards;
+    if (practiceScope === 'sentence') return sentenceCards;
+    if (practiceScope === 'recent') {
+      return [...savedCards]
+        .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+        .slice(0, 20);
+    }
+    return savedCards;
+  }, [practiceScope, savedCards, wordCards, sentenceCards]);
   const currentStudyEntry = studyQueue[studyIndex];
+
+  const multiSelectedOnPage = useMemo(
+    () => new Set(activePage ? (multiSelections[activePage.id] ?? []) : []),
+    [activePage, multiSelections],
+  );
+  const multiItems = useMemo(
+    () => buildMultiItems(pages, multiSelections, multiSplits),
+    [pages, multiSelections, multiSplits],
+  );
 
   const overlayBoxes = useMemo(() => {
     if (!canDrawBoxes || !activePage) return [];
@@ -1020,7 +1214,10 @@ function App() {
         index >= Math.min(selectedRange.start, selectedRange.end) &&
         index <= Math.max(selectedRange.start, selectedRange.end);
       const isHighlighted =
-        rangeStartIndex === index || isInSelectedRange || lastSelectedIndex === index;
+        rangeStartIndex === index ||
+        isInSelectedRange ||
+        lastSelectedIndex === index ||
+        (selectionMode === 'multi' && multiSelectedOnPage.has(index));
 
       return {
         ...box,
@@ -1034,7 +1231,7 @@ function App() {
         },
       };
     });
-  }, [activePage, canDrawBoxes, lastSelectedIndex, rangeStartIndex, selectedRange]);
+  }, [activePage, canDrawBoxes, lastSelectedIndex, rangeStartIndex, selectedRange, selectionMode, multiSelectedOnPage]);
 
   const updatePages = (updater) => {
     const nextPages = typeof updater === 'function' ? updater(pagesRef.current) : updater;
@@ -1331,22 +1528,9 @@ function App() {
 
       const results = await Promise.all(
         targetsToFetch.map(async (targetCode) => {
-          const endpoint = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(
-            cleanedText,
-          )}&langpair=${encodeURIComponent(`${source}|${targetCode}`)}`;
-          const response = await fetch(endpoint);
-
-          if (!response.ok) {
-            throw new Error(`Translation service did not respond (${response.status})`);
-          }
-
-          const result = await response.json();
-          const isError = result?.responseStatus && result.responseStatus >= 400;
-
-          const entry = isError
-            ? { text: result?.responseDetails || 'No translation result found.', confidence: null, alternates: [] }
-            : pickBestTranslation(result);
-
+          const entry = await fetchTranslation(cleanedText, source, targetCode, {
+            withAlternates: targetCode === target,
+          });
           return [targetCode, entry];
         }),
       );
@@ -1436,6 +1620,19 @@ function App() {
   };
 
   const handleBoxClick = (box, index) => {
+    if (selectionMode === 'multi') {
+      if (!activePage) return;
+      setBulkMessage('');
+      setMultiSelections((current) => {
+        const selected = current[activePage.id] ?? [];
+        const next = selected.includes(index)
+          ? selected.filter((item) => item !== index)
+          : [...selected, index];
+        return { ...current, [activePage.id]: next };
+      });
+      return;
+    }
+
     if (selectionMode === 'word') {
       if (index === lastSelectedIndex) {
         setLastSelectedIndex(null);
@@ -1485,41 +1682,140 @@ function App() {
     setTranslations({});
   };
 
+  // Adds cards for [{ original, translated }], skipping exact duplicates.
+  // Returns how many were new.
+  const addCards = (pairs) => {
+    const now = Date.now();
+    const isDuplicate = (cards, original, translated) =>
+      cards.some(
+        (card) =>
+          card.originalText.toLowerCase() === original.toLowerCase() &&
+          card.translatedText.toLowerCase() === translated.toLowerCase() &&
+          card.sourceLanguage === sourceLanguage &&
+          card.targetLanguage === targetLanguage,
+      );
+
+    const newCards = [];
+    pairs.forEach(({ original, translated }, index) => {
+      const cleanOriginal = cleanText(original);
+      const cleanTranslated = cleanText(translated);
+      if (!cleanOriginal || !cleanTranslated) return;
+      if (isDuplicate(savedCards, cleanOriginal, cleanTranslated)) return;
+      if (isDuplicate(newCards, cleanOriginal, cleanTranslated)) return;
+
+      newCards.push({
+        id: `${now}-${index}-${cleanOriginal.toLowerCase()}-${targetLanguage}`,
+        originalText: cleanOriginal,
+        translatedText: cleanTranslated,
+        type: getCardType(cleanOriginal),
+        sourceLanguage,
+        targetLanguage,
+        // Keep the tapped order when sorting by "last added".
+        createdAt: new Date(now + index).toISOString(),
+        ...createSchedule(),
+      });
+    });
+
+    if (newCards.length) setSavedCards((currentCards) => [...newCards.reverse(), ...currentCards]);
+    return newCards.length;
+  };
+
   const handleSaveCard = () => {
     const original = cleanText(selectedText);
     const translated = cleanText(translatedText);
 
     if (!original || !translated || isTranslating) return;
 
-    const cardType = getCardType(original);
-    const nextCard = {
-      id: `${Date.now()}-${original.toLowerCase()}-${targetLanguage}`,
-      originalText: original,
-      translatedText: translated,
-      type: cardType,
-      sourceLanguage,
-      targetLanguage,
-      createdAt: new Date().toISOString(),
-      ...createSchedule(),
-    };
-
-    setSavedCards((currentCards) => {
-      const alreadySaved = currentCards.some(
-        (card) =>
-          card.originalText.toLowerCase() === original.toLowerCase() &&
-          card.translatedText.toLowerCase() === translated.toLowerCase() &&
-          (card.type ?? getCardType(card.originalText)) === cardType &&
-          card.sourceLanguage === sourceLanguage &&
-          card.targetLanguage === targetLanguage,
-      );
-
-      if (alreadySaved) return currentCards;
-      return [nextCard, ...currentCards];
-    });
+    addCards([{ original, translated }]);
 
     setLastSelectedIndex(null);
     setRangeStartIndex(null);
     setSelectedRange(null);
+  };
+
+  const handleRemoveMultiItem = (item) => {
+    setMultiSelections((current) => ({
+      ...current,
+      [item.pageId]: (current[item.pageId] ?? []).filter((index) => !item.indices.includes(index)),
+    }));
+  };
+
+  const handleSplitMultiItem = (item) => {
+    setMultiSplits((current) => ({
+      ...current,
+      [item.pageId]: [...(current[item.pageId] ?? []), ...item.indices.slice(1)],
+    }));
+  };
+
+  const handleClearMulti = () => {
+    bulkRequestRef.current += 1;
+    setMultiSelections({});
+    setMultiSplits({});
+    setBulkRows(null);
+  };
+
+  const handleBulkTranslate = async () => {
+    if (!multiItems.length) return;
+
+    const requestId = bulkRequestRef.current + 1;
+    bulkRequestRef.current = requestId;
+    setBulkMessage('');
+    const source = sourceLanguage;
+    const target = targetLanguage;
+    const rows = multiItems.map((item) => ({
+      key: item.key,
+      original: item.text,
+      translated: '',
+      status: 'loading',
+    }));
+    setBulkRows(rows);
+
+    const updateRow = (key, patch) => {
+      if (bulkRequestRef.current !== requestId) return;
+      setBulkRows((current) =>
+        current ? current.map((row) => (row.key === key ? { ...row, ...patch } : row)) : current,
+      );
+    };
+
+    // A few at a time: fast, but gentle on the free translation endpoints.
+    let next = 0;
+    const worker = async () => {
+      while (next < rows.length && bulkRequestRef.current === requestId) {
+        const row = rows[next];
+        next += 1;
+        const cacheKey = getTranslationCacheKey(source, row.original);
+        const cached = translationCache[cacheKey]?.[target];
+        const entry = cached ?? (await fetchTranslation(row.original, source, target));
+        const ok = entry.text && entry.text !== NO_TRANSLATION;
+        updateRow(row.key, { translated: ok ? entry.text : '', status: ok ? 'done' : 'error' });
+        if (ok && !cached) {
+          setTranslationCache((current) => ({
+            ...current,
+            [cacheKey]: { ...(current[cacheKey] ?? {}), [target]: entry },
+          }));
+        }
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+  };
+
+  const canBulkSave = Boolean(
+    bulkRows &&
+      !bulkRows.some((row) => row.status === 'loading') &&
+      bulkRows.some((row) => cleanText(row.translated)),
+  );
+
+  const handleBulkSave = () => {
+    if (!bulkRows) return;
+    const ready = bulkRows.filter((row) => cleanText(row.original) && cleanText(row.translated));
+    const added = addCards(ready.map(({ original, translated }) => ({ original, translated })));
+    const skipped = ready.length - added;
+    setBulkMessage(
+      `${added} card${added === 1 ? '' : 's'} added` +
+        (skipped ? ` (${skipped} already saved)` : '') +
+        (bulkRows.length > ready.length ? ` · ${bulkRows.length - ready.length} without translation skipped` : ''),
+    );
+    handleClearMulti();
   };
 
   const toggleTheme = () => {
@@ -1530,10 +1826,12 @@ function App() {
     setSavedCards((currentCards) => currentCards.filter((card) => card.id !== cardId));
   };
 
-  const handleStartStudy = () => {
-    if (dueCards.length === 0) return;
+  const handleStartStudy = (mode = 'due', cards = dueCards) => {
+    if (cards.length === 0) return;
 
-    const shuffledCards = [...dueCards].sort(() => Math.random() - 0.5);
+    setStudyMode(mode);
+    setLastStudyCardIds(cards.map((card) => card.id));
+    const shuffledCards = [...cards].sort(() => Math.random() - 0.5);
     const entries = shuffledCards.map((card) => buildStudyEntry(card, studyDirection, savedCards));
 
     setStudyQueue(entries);
@@ -1558,9 +1856,11 @@ function App() {
     const entry = studyQueue[studyIndex];
     const knewIt = selectedStudyOption === entry.correctAnswer;
 
-    setSavedCards((currentCards) =>
-      currentCards.map((card) => (card.id === entry.cardId ? gradeCard(card, knewIt) : card)),
-    );
+    if (studyMode === 'due') {
+      setSavedCards((currentCards) =>
+        currentCards.map((card) => (card.id === entry.cardId ? gradeCard(card, knewIt) : card)),
+      );
+    }
 
     // A wrong answer resets the card's due date to tomorrow (real spacing),
     // but is also re-appended to *this* session's queue so it gets one more
@@ -1792,7 +2092,18 @@ function App() {
                 >
                   Sentence/Phrase
                 </button>
+                <button
+                  type="button"
+                  onClick={() => handleSelectionModeChange('multi')}
+                  style={{
+                    ...styles.selectionButton,
+                    ...(selectionMode === 'multi' ? styles.activeSelectionButton : {}),
+                  }}
+                >
+                  Multiple
+                </button>
               </div>
+              {bulkMessage && <div style={styles.bulkMessage}>{bulkMessage}</div>}
               {selectionMode === 'range' && (
                 <div style={styles.rangeHelp}>
                   {rangeStartIndex === null
@@ -1809,6 +2120,136 @@ function App() {
                   )}
                 </div>
               )}
+              {selectionMode === 'multi' && (
+                <div style={styles.multiPanel}>
+                  {!bulkRows && (
+                    <>
+                      <span style={styles.selectedHint}>
+                        Tap every word you want as a card (on any page). Words tapped next to each
+                        other on one line become one phrase. Use “split” to separate them.
+                      </span>
+                      {multiItems.length > 0 && (
+                        <div style={styles.multiChips}>
+                          {multiItems.map((item) => (
+                            <span key={item.key} style={styles.multiChip}>
+                              {item.text}
+                              {item.indices.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleSplitMultiItem(item)}
+                                  style={styles.multiChipAction}
+                                >
+                                  split
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveMultiItem(item)}
+                                style={styles.multiChipAction}
+                                aria-label={`Remove ${item.text}`}
+                              >
+                                ×
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <div style={styles.multiActions}>
+                        <button
+                          type="button"
+                          onClick={handleBulkTranslate}
+                          disabled={multiItems.length === 0}
+                          style={{
+                            ...styles.saveCardButton,
+                            ...(multiItems.length === 0 ? styles.disabledButton : {}),
+                          }}
+                        >
+                          {multiItems.length === 0
+                            ? 'Translate'
+                            : `Translate ${multiItems.length} ${multiItems.length === 1 ? 'item' : 'items'}`}
+                        </button>
+                        {multiItems.length > 0 && (
+                          <button type="button" onClick={handleClearMulti} style={styles.clearRangeButton}>
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  )}
+
+                  {bulkRows && (
+                    <>
+                      <span style={styles.selectedHint}>
+                        {getLanguageLabel(sourceLanguage)} → {getLanguageLabel(targetLanguage)}: check
+                        the translations, fix any you like, then add them all.
+                      </span>
+                      <div style={styles.bulkList}>
+                        {bulkRows.map((row) => (
+                          <div key={row.key} style={styles.bulkRow}>
+                            <input
+                              value={row.original}
+                              onChange={(event) =>
+                                setBulkRows((current) =>
+                                  current.map((item) =>
+                                    item.key === row.key ? { ...item, original: event.target.value } : item,
+                                  ),
+                                )
+                              }
+                              style={styles.bulkInput}
+                              aria-label="Original"
+                            />
+                            <input
+                              value={row.translated}
+                              placeholder={row.status === 'loading' ? 'Translating…' : 'No translation, type one'}
+                              onChange={(event) =>
+                                setBulkRows((current) =>
+                                  current.map((item) =>
+                                    item.key === row.key
+                                      ? { ...item, translated: event.target.value, status: 'done' }
+                                      : item,
+                                  ),
+                                )
+                              }
+                              style={styles.bulkInput}
+                              aria-label="Translation"
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setBulkRows((current) => current.filter((item) => item.key !== row.key))
+                              }
+                              style={styles.multiChipAction}
+                              aria-label={`Remove ${row.original}`}
+                            >
+                              ×
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                      <div style={styles.multiActions}>
+                        <button
+                          type="button"
+                          onClick={handleBulkSave}
+                          disabled={!canBulkSave}
+                          style={{
+                            ...styles.saveCardButton,
+                            ...(!canBulkSave ? styles.disabledButton : {}),
+                          }}
+                        >
+                          {bulkRows.some((row) => row.status === 'loading')
+                            ? 'Translating…'
+                            : `Add ${bulkRows.filter((row) => cleanText(row.translated)).length} cards`}
+                        </button>
+                        <button type="button" onClick={() => setBulkRows(null)} style={styles.clearRangeButton}>
+                          Back
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+              {selectionMode !== 'multi' && (
+              <>
               <textarea
                 value={selectedText ?? ''}
                 onChange={(event) => setSelectedText(event.target.value)}
@@ -1832,6 +2273,8 @@ function App() {
                   Retranslate
                 </button>
               </div>
+              </>
+              )}
             </div>
 
             <div style={styles.translationBlock}>
@@ -1867,6 +2310,8 @@ function App() {
                   </select>
                 </label>
               </div>
+              {selectionMode !== 'multi' && (
+              <>
               <textarea
                 value={translatedText}
                 onChange={(event) => setTranslatedText(event.target.value)}
@@ -1930,6 +2375,8 @@ function App() {
                   </div>
                 ))}
               </div>
+              </>
+              )}
             </div>
 
             <div style={styles.resultBlock}>
@@ -1973,14 +2420,38 @@ function App() {
               </select>
               <button
                 type="button"
-                onClick={handleStartStudy}
+                onClick={() => handleStartStudy('due', dueCards)}
                 disabled={dueCards.length === 0}
+                title="Spaced repetition: only cards due today; answers update their schedule."
                 style={{
                   ...styles.studyStartButton,
                   ...(dueCards.length === 0 ? styles.disabledButton : {}),
                 }}
               >
-                Start Study
+                Review due ({dueCards.length})
+              </button>
+              <select
+                value={practiceScope}
+                onChange={(event) => setPracticeScope(event.target.value)}
+                style={styles.studyDirectionSelect}
+                aria-label="Practice which cards"
+              >
+                <option value="all">All cards ({savedCards.length})</option>
+                <option value="word">Words ({wordCards.length})</option>
+                <option value="sentence">Sentences ({sentenceCards.length})</option>
+                <option value="recent">Last added (20)</option>
+              </select>
+              <button
+                type="button"
+                onClick={() => handleStartStudy('practice', practiceCards)}
+                disabled={practiceCards.length === 0}
+                title="Practice any time; does not change review dates."
+                style={{
+                  ...styles.studyStartButton,
+                  ...(practiceCards.length === 0 ? styles.disabledButton : {}),
+                }}
+              >
+                Practice ({practiceCards.length})
               </button>
             </div>
           </div>
@@ -2098,8 +2569,22 @@ function App() {
             ) : (
               <>
                 <p style={styles.studyDoneText}>
-                  All caught up! No cards are due for review right now.
+                  {studyMode === 'practice'
+                    ? 'Practice finished! You can go again with the same cards.'
+                    : 'Review finished! These cards will come back on their review dates — you can still practice them any time.'}
                 </p>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleStartStudy(
+                      'practice',
+                      savedCards.filter((card) => lastStudyCardIds.includes(card.id)),
+                    )
+                  }
+                  style={styles.studyContinueButton}
+                >
+                  Practice these cards again
+                </button>
                 <button type="button" onClick={handleCloseStudy} style={styles.studyCloseWideButton}>
                   Close
                 </button>
@@ -2466,6 +2951,78 @@ function createStyles(c) {
       color: c.textSecondary,
       fontSize: 12,
       lineHeight: 1.35,
+    },
+    bulkMessage: {
+      marginTop: 10,
+      padding: '8px 10px',
+      borderRadius: 8,
+      background: c.successTint,
+      border: `1px solid ${c.successBorder}`,
+      color: c.success,
+      fontSize: 14,
+    },
+    multiPanel: {
+      display: 'grid',
+      gap: 10,
+      marginTop: 10,
+    },
+    multiChips: {
+      display: 'flex',
+      flexWrap: 'wrap',
+      gap: 6,
+    },
+    multiChip: {
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: 4,
+      maxWidth: '100%',
+      padding: '4px 4px 4px 10px',
+      borderRadius: 999,
+      background: c.accentSoft,
+      border: `1px solid ${c.boxOutline}`,
+      color: c.text,
+      fontSize: 14,
+      overflowWrap: 'anywhere',
+    },
+    multiChipAction: {
+      minWidth: 28,
+      height: 28,
+      padding: '0 6px',
+      border: 'none',
+      borderRadius: 999,
+      background: 'transparent',
+      color: c.textMuted,
+      fontSize: 13,
+      cursor: 'pointer',
+      flexShrink: 0,
+    },
+    multiActions: {
+      display: 'flex',
+      flexWrap: 'wrap',
+      alignItems: 'center',
+      gap: 8,
+    },
+    bulkList: {
+      display: 'grid',
+      gap: 6,
+      maxHeight: '50vh',
+      overflowY: 'auto',
+    },
+    bulkRow: {
+      display: 'grid',
+      gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr) auto',
+      gap: 6,
+      alignItems: 'center',
+    },
+    bulkInput: {
+      minWidth: 0,
+      minHeight: 36,
+      padding: '0 8px',
+      border: `1px solid ${c.borderStrong}`,
+      borderRadius: 6,
+      background: c.surface,
+      color: c.text,
+      fontSize: 14,
     },
     clearRangeButton: {
       justifySelf: 'start',
