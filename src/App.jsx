@@ -41,6 +41,7 @@ const SAVED_CARDS_STORAGE_KEY = 'ocr-flashcard-saved-cards-v1';
 // v3: switched to Google translations; v2 entries hold the worse MyMemory results.
 const TRANSLATION_CACHE_STORAGE_KEY = 'ocr-flashcard-translation-cache-v3';
 const THEME_STORAGE_KEY = 'ocr-flashcard-theme-v1';
+const QUIZ_STYLE_STORAGE_KEY = 'ocr-flashcard-quiz-style-v1';
 
 const palettes = {
   light: {
@@ -1154,6 +1155,16 @@ function App() {
   const [lastStudyCardIds, setLastStudyCardIds] = useState([]);
   const [studyIndex, setStudyIndex] = useState(0);
   const [selectedStudyOption, setSelectedStudyOption] = useState(null);
+  // 'choice' = pick the right answer out of two; 'flip' = flip the card and self-grade ✓ / ✗.
+  const [quizStyle, setQuizStyle] = useState(() => {
+    try {
+      return window.localStorage.getItem(QUIZ_STYLE_STORAGE_KEY) === 'choice' ? 'choice' : 'flip';
+    } catch {
+      return 'flip';
+    }
+  });
+  const [isStudyFlipped, setIsStudyFlipped] = useState(false);
+  const [studyStats, setStudyStats] = useState({ known: 0, unknown: 0, firstTry: 0, total: 0, missed: [] });
 
   const styles = useMemo(() => createStyles(palettes[theme]), [theme]);
   const activePage = pages.find((page) => page.id === activePageId) ?? null;
@@ -1837,6 +1848,8 @@ function App() {
     setStudyQueue(entries);
     setStudyIndex(0);
     setSelectedStudyOption(null);
+    setIsStudyFlipped(false);
+    setStudyStats({ known: 0, unknown: 0, firstTry: 0, total: entries.length, missed: [] });
     setIsStudyOpen(true);
   };
 
@@ -1852,9 +1865,40 @@ function App() {
     setSelectedStudyOption(option);
   };
 
+  const handleChangeQuizStyle = (style) => {
+    setQuizStyle(style);
+    try {
+      window.localStorage.setItem(QUIZ_STYLE_STORAGE_KEY, style);
+    } catch (error) {
+      console.error(error);
+    }
+  };
+
   const handleContinueStudy = () => {
     const entry = studyQueue[studyIndex];
-    const knewIt = selectedStudyOption === entry.correctAnswer;
+    gradeStudyEntry(entry, selectedStudyOption === entry.correctAnswer);
+  };
+
+  // Flip mode: ✓ removes the card from this session, ✗ sends it to the back of the queue so
+  // it is asked again at the end, until every card is known.
+  const handleSelfGrade = (knewIt) => {
+    const entry = studyQueue[studyIndex];
+    if (entry) gradeStudyEntry(entry, knewIt);
+  };
+
+  const gradeStudyEntry = (entry, knewIt) => {
+    const seenBefore = studyQueue.slice(0, studyIndex).some((item) => item.cardId === entry.cardId);
+    setStudyStats((current) => ({
+      ...current,
+      known: current.known + (knewIt ? 1 : 0),
+      unknown: current.unknown + (knewIt ? 0 : 1),
+      firstTry: current.firstTry + (knewIt && !seenBefore ? 1 : 0),
+      missed:
+        !knewIt && !current.missed.includes(entry.cardId)
+          ? [...current.missed, entry.cardId]
+          : current.missed,
+    }));
+    setIsStudyFlipped(false);
 
     if (studyMode === 'due') {
       setSavedCards((currentCards) =>
@@ -2418,6 +2462,15 @@ function App() {
                 <option value="translated-to-original">Quiz: Translation → Original</option>
                 <option value="mixed">Quiz: Mixed</option>
               </select>
+              <select
+                value={quizStyle}
+                onChange={(event) => handleChangeQuizStyle(event.target.value)}
+                style={styles.studyDirectionSelect}
+                aria-label="Quiz style"
+              >
+                <option value="flip">Style: Flip cards ✓ / ✗</option>
+                <option value="choice">Style: Multiple choice</option>
+              </select>
               <button
                 type="button"
                 onClick={() => handleStartStudy('due', dueCards)}
@@ -2508,6 +2561,9 @@ function App() {
                 <div style={styles.studyHeader}>
                   <span style={styles.studyProgress}>
                     {studyIndex + 1} / {studyQueue.length}
+                    {studyStats.unknown > 0 && (
+                      <span style={styles.studyRepeatNote}> · missed cards come back at the end</span>
+                    )}
                   </span>
                   <button
                     type="button"
@@ -2519,6 +2575,68 @@ function App() {
                   </button>
                 </div>
 
+                {quizStyle === 'flip' ? (
+                  <>
+                    <div
+                      style={styles.studyFlipPerspective}
+                      onClick={() => setIsStudyFlipped((current) => !current)}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter' || event.key === ' ') {
+                          event.preventDefault();
+                          setIsStudyFlipped((current) => !current);
+                        }
+                      }}
+                      aria-label={isStudyFlipped ? 'Show the front' : 'Flip to see the answer'}
+                    >
+                      <div
+                        style={{
+                          ...styles.flashcardInner,
+                          transform: isStudyFlipped ? 'rotateY(180deg)' : 'rotateY(0deg)',
+                        }}
+                      >
+                        <div style={{ ...styles.flashcardFace, ...styles.flashcardFront }}>
+                          <span style={styles.cardLanguage}>
+                            {getLanguageLabel(currentStudyEntry.promptLanguage)}
+                          </span>
+                          <strong style={styles.studyFlipText}>{currentStudyEntry.promptText}</strong>
+                          <span style={styles.cardHint}>Tap to flip</span>
+                        </div>
+                        <div style={{ ...styles.flashcardFace, ...styles.flashcardBack }}>
+                          <span style={styles.cardLanguage}>
+                            {getLanguageLabel(currentStudyEntry.answerLanguage)}
+                          </span>
+                          <strong style={styles.studyFlipText}>{currentStudyEntry.correctAnswer}</strong>
+                          <span style={styles.cardHint}>{currentStudyEntry.promptText}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <span style={styles.studyFlipHint}>Did you know it?</span>
+                    <div style={styles.selfGradeRow}>
+                      <button
+                        type="button"
+                        onClick={() => handleSelfGrade(true)}
+                        style={{ ...styles.selfGradeButton, ...styles.selfGradeKnown }}
+                        aria-label="I knew it"
+                      >
+                        <span style={styles.selfGradeIcon}>✓</span>
+                        I knew it
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSelfGrade(false)}
+                        style={{ ...styles.selfGradeButton, ...styles.selfGradeUnknown }}
+                        aria-label="I didn't know it"
+                      >
+                        <span style={styles.selfGradeIcon}>✗</span>
+                        Didn't know
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                <>
                 <div style={styles.studyCardBody}>
                   <span style={styles.cardLanguage}>
                     {currentStudyEntry.cardType === 'sentence' ? 'Sentence/Phrase' : 'Word'} -{' '}
@@ -2565,9 +2683,28 @@ function App() {
                     {studyIndex + 1 < studyQueue.length ? 'Next' : 'Finish'}
                   </button>
                 )}
+                </>
+                )}
               </>
             ) : (
               <>
+                <p style={styles.studyDoneScore}>
+                  {studyStats.firstTry} / {studyStats.total} known on the first try
+                </p>
+                {studyStats.missed.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleStartStudy(
+                        'practice',
+                        savedCards.filter((card) => studyStats.missed.includes(card.id)),
+                      )
+                    }
+                    style={{ ...styles.studyContinueButton, ...styles.selfGradeUnknown }}
+                  >
+                    Practice the {studyStats.missed.length} I missed
+                  </button>
+                )}
                 <p style={styles.studyDoneText}>
                   {studyMode === 'practice'
                     ? 'Practice finished! You can go again with the same cards.'
@@ -3441,6 +3578,62 @@ function createStyles(c) {
       border: `1px solid ${c.danger}`,
       background: c.danger,
       color: c.dangerText,
+    },
+    studyFlipPerspective: {
+      height: 220,
+      perspective: 1000,
+      cursor: 'pointer',
+      outline: 'none',
+    },
+    studyFlipText: {
+      fontSize: 26,
+      lineHeight: 1.25,
+      textAlign: 'center',
+      overflowWrap: 'anywhere',
+    },
+    studyFlipHint: {
+      textAlign: 'center',
+      fontSize: 14,
+      color: c.textMuted,
+    },
+    selfGradeRow: {
+      display: 'grid',
+      gridTemplateColumns: '1fr 1fr',
+      gap: 10,
+    },
+    selfGradeButton: {
+      display: 'grid',
+      justifyItems: 'center',
+      gap: 2,
+      minHeight: 76,
+      border: 0,
+      borderRadius: 12,
+      fontSize: 15,
+      fontWeight: 800,
+      cursor: 'pointer',
+      touchAction: 'manipulation',
+    },
+    selfGradeIcon: {
+      fontSize: 30,
+      lineHeight: 1,
+    },
+    selfGradeKnown: {
+      background: c.success,
+      color: c.successText,
+    },
+    selfGradeUnknown: {
+      background: c.danger,
+      color: c.dangerText,
+    },
+    studyRepeatNote: {
+      fontWeight: 400,
+      color: c.textMuted,
+    },
+    studyDoneScore: {
+      margin: 0,
+      fontSize: 20,
+      fontWeight: 800,
+      textAlign: 'center',
     },
     studyContinueButton: {
       minHeight: 44,
